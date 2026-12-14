@@ -1,15 +1,15 @@
 {
-    "Id": "{{.Id}}",
+    "Id": "cd539212-a5c3-4b12-99be-ed2312100665",
     "TriggerKeywords": [
-        "{{.TriggerKeyword}}"
+        "argus"
     ],
-    "Name": "{{.Name}}",
-    "Description": "{{.Description}}",
-    "Author": "{{.Author}}",
+    "Name": "Argus",
+    "Description": "Query the running Argus Task Manager in Wox.",
+    "Author": "dragonish",
     "Version": "0.0.1",
     "MinWoxVersion": "2.0.0",
     "Runtime": "python",
-    "Website": "{{.Website}}",
+    "Website": "https://github.com/dragonish/Wox.Plugin.Argus",
     "Entry": "main.py",
     "Icon": "relative:images/app.svg",
     "SupportedOS": [

@@ -83,13 +83,13 @@ endif
 
 package: check-init build
 ifeq ($(OS),Windows_NT)
-	if (Test-Path 'wox.plugin.{{.Name}}.zip') { Remove-Item -Force 'wox.plugin.{{.Name}}.zip' }
-	if (Test-Path 'wox.plugin.{{.Name}}.wox') { Remove-Item -Force 'wox.plugin.{{.Name}}.wox' }
-	Compress-Archive -Path '$(DIST_DIR)\*' -DestinationPath 'wox.plugin.{{.Name}}.zip'
-	Move-Item 'wox.plugin.{{.Name}}.zip' 'wox.plugin.{{.Name}}.wox'
+	if (Test-Path 'wox.plugin.argus.zip') { Remove-Item -Force 'wox.plugin.argus.zip' }
+	if (Test-Path 'wox.plugin.argus.wox') { Remove-Item -Force 'wox.plugin.argus.wox' }
+	Compress-Archive -Path '$(DIST_DIR)\*' -DestinationPath 'wox.plugin.argus.zip'
+	Move-Item 'wox.plugin.argus.zip' 'wox.plugin.argus.wox'
 	if (Test-Path '$(DIST_DIR)') { Remove-Item -Recurse -Force '$(DIST_DIR)' }
 else
-	cd $(DIST_DIR) && zip -r "../wox.plugin.{{.Name}}.wox" .
+	cd $(DIST_DIR) && zip -r "../wox.plugin.argus.wox" .
 	rm -rf $(DIST_DIR)
 endif
 
