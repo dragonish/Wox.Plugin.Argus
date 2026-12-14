@@ -51,11 +51,19 @@
             "Description": "i18n:command_history"
         },
         {
+            "Command": "trend",
+            "Description": "i18n:command_trend"
+        },
+        {
             "Command": "services",
             "Description": "i18n:command_services",
             "Aliases": [
                 "service"
             ]
+        },
+        {
+            "Command": "group",
+            "Description": "i18n:command_group"
         },
         {
             "Command": "startup",
@@ -133,8 +141,10 @@
             "command_disk": "Processes sorted by disk activity",
             "command_net": "Processes sorted by network activity",
             "command_pid": "Process details by PID",
-            "command_history": "History: yesterday, today, 7d, 30d, a date or a moment",
+            "command_history": "History: yesterday, today, 7d, 30d, a date, a moment, or a sort key",
+            "command_trend": "History metric trends",
             "command_services": "Search Windows services",
+            "command_group": "Group processes by program name",
             "command_startup": "Search startup items",
             "command_help": "Show usage",
             "setting_argus_path": "Path to argus.exe",
@@ -152,8 +162,10 @@
             "command_disk": "按磁盘活动排序查看进程",
             "command_net": "按网络活动排序查看进程",
             "command_pid": "按进程 ID 查看进程详情",
-            "command_history": "历史记录：yesterday、today、7d、30d、日期或时刻",
+            "command_history": "历史记录：yesterday、today、7d、30d、日期、时刻或排序",
+            "command_trend": "历史指标趋势",
             "command_services": "搜索 Windows 服务",
+            "command_group": "按程序名聚合进程",
             "command_startup": "搜索启动项",
             "command_help": "查看用法",
             "setting_argus_path": "argus.exe 路径",

@@ -19,9 +19,14 @@ from src.main import (
     fmt_kibps,
     fmt_mib,
     fmt_mib_compact,
+    fmt_quantity,
     history_moment,
     history_range,
+    parse_group_argument,
+    parse_history_argument,
     parse_query,
+    parse_service_argument,
+    parse_trend_argument,
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +77,7 @@ OVERVIEW = {
         "clockMHz": 4600,
         "packageCelsius": 55.0,
         "packageWatts": 65.0,
+        "thermalThrottling": False,
     },
     "memory": {
         "totalMiB": 65536,
@@ -93,11 +99,75 @@ OVERVIEW = {
             "watts": 90.0,
         }
     ],
-    "disks": [{"model": "WD_BLACK SN850X", "volumes": ["C:"], "activePercent": 3.0, "readKiBps": 2048, "writeKiBps": 1024}],
-    "networkAdapters": [{"name": "Ethernet", "description": "Realtek Gaming 2.5GbE", "receiveKiBps": 5120, "sendKiBps": 640}],
+    "disks": [
+        {
+            "model": "WD_BLACK SN850X",
+            "volumes": ["C:"],
+            "ssd": True,
+            "sizeGiB": 1863.0,
+            "activePercent": 3.0,
+            "readKiBps": 2048,
+            "writeKiBps": 1024,
+            "responseMs": 0.1,
+            "celsius": 29.0,
+        }
+    ],
+    "networkAdapters": [
+        {
+            "name": "Ethernet",
+            "description": "Realtek Gaming 2.5GbE",
+            "kind": "ethernet",
+            "linkMbps": 1000,
+            "receiveKiBps": 5120,
+            "sendKiBps": 640,
+        }
+    ],
     "processes": {"count": 320, "threads": 5400, "handles": 180000},
     "uptimeHours": 26.5,
-    "history": {"recording": True},
+    "history": {"recording": True, "from": "2026-12-13T16:14:10+08:00", "to": "2026-12-14T21:56:45+08:00"},
+}
+
+HISTORY_METRICS = {
+    "metrics": [
+        {"key": "cpu", "label": "", "unit": "percent", "group": "cpu", "device": None},
+        {"key": "cpuTemp", "label": "", "unit": "celsius", "group": "cpu", "device": None},
+        {"key": "cpuPower", "label": "", "unit": "watts", "group": "cpu", "device": None},
+        {"key": "memUsed", "label": "", "unit": "bytes", "group": "memory", "device": None},
+        {"key": "gpu", "label": "", "unit": "percent", "group": "gpu", "device": None},
+        {"key": "diskRead", "label": "", "unit": "bytesPerSecond", "group": "disk", "device": None},
+        {"key": "diskWrite", "label": "", "unit": "bytesPerSecond", "group": "disk", "device": None},
+        {"key": "netReceive", "label": "", "unit": "bytesPerSecond", "group": "network", "device": None},
+        {"key": "netSend", "label": "", "unit": "bytesPerSecond", "group": "network", "device": None},
+    ]
+}
+METRIC_UNITS = {metric["key"]: metric["unit"] for metric in HISTORY_METRICS["metrics"]}
+SERIES_VALUES = {
+    "percent": ([7.2, 6.6, 6.2], [42.9, 66.2, 57.0]),
+    "celsius": ([41.0, 43.5, 44.2], [55.0, 60.0, 62.0]),
+    "watts": ([35.0, 40.0, 38.0], [60.0, 70.0, 65.0]),
+    "bytes": ([21.0 * 1024**3, 20.5 * 1024**3, 20.0 * 1024**3], [23.0 * 1024**3, 22.0 * 1024**3, 21.5 * 1024**3]),
+    "bytesPerSecond": ([1024.0, 2048.0, 4096.0], [10240.0, 20480.0, 40960.0]),
+}
+
+GROUPED_PROGRAMS = {
+    "sampledAt": "2026-12-14T21:57:01+08:00",
+    "sortedBy": "cpu",
+    "matched": 16,
+    "groups": 4,
+    "shown": 1,
+    "programs": [
+        {
+            "name": "chrome.exe",
+            "processes": 12,
+            "cpuPercent": 12.5,
+            "memoryMiB": 2048,
+            "diskReadKiBps": 128,
+            "diskWriteKiBps": 64,
+            "networkKiBps": 512,
+            "gpuPercent": 3.0,
+            "gpuMemoryMiB": 512,
+        }
+    ],
 }
 
 PROCESS_ROW = {
@@ -191,7 +261,35 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
         if tool == "get_overview":
             return OVERVIEW
         if tool == "list_processes":
+            if arguments.get("byName"):
+                return GROUPED_PROGRAMS
             return {"matched": 1, "shown": 1, "processes": [PROCESS_ROW]}
+        if tool == "list_history_metrics":
+            return HISTORY_METRICS
+        if tool == "get_history_series":
+            keys = [str(key) for key in arguments.get("keys") or []]
+            at = [
+                "2026-12-14T00:00:00+08:00",
+                "2026-12-14T01:00:00+08:00",
+                "2026-12-14T02:00:00+08:00",
+            ]
+            series: dict[str, Any] = {}
+            for key in keys:
+                unit = METRIC_UNITS.get(key, "percent")
+                means, peaks = SERIES_VALUES[unit]
+                series[key] = {"unit": unit, "mean": list(means), "max": list(peaks)}
+            return {
+                "bucketSeconds": 3600,
+                "at": at,
+                "series": series,
+                "gaps": [
+                    {
+                        "from": "2026-12-14T02:30:00+08:00",
+                        "to": "2026-12-14T03:00:00+08:00",
+                        "reason": "shutdown",
+                    }
+                ],
+            }
         if tool == "get_process":
             if arguments.get("pid") == 4242:
                 return PROCESS_DETAIL
@@ -232,7 +330,30 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                 ],
             }
         if tool == "get_history_moment":
-            return {"at": arguments["at"], "system": {"cpu": 80.0}, "programCount": 90, "processes": [PROCESS_ROW]}
+            return {
+                "at": arguments["at"],
+                "spanSeconds": 5.0,
+                "system": {
+                    "cpu": 80.0,
+                    "cpuTemp": 62.5,
+                    "cpuPower": 45.2,
+                    "gpu": 12.0,
+                    "memUsed": 21.5 * 1024**3,
+                    "memTotal": 63.9 * 1024**3,
+                    "diskRead": 13054.0,
+                    "diskWrite": 565484.2,
+                    "netReceive": 442518.0,
+                    "netSend": 2453.6,
+                    "disk.deadbeef.read": 13054.0,
+                    "nic.deadbeef.receive": 442518.0,
+                },
+                "programCount": 90,
+                "processes": [PROCESS_ROW],
+                "mostProcesses": [
+                    {"name": "svchost.exe", "processes": 85},
+                    {"name": "chrome.exe", "processes": 27},
+                ],
+            }
         if tool == "list_services":
             return {
                 "total": 240,
@@ -301,6 +422,43 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(parse_query("history", "yesterday"), ("history", "yesterday"))
         self.assertEqual(parse_query("", "services spool"), ("services", "spool"))
         self.assertEqual(parse_query("", "pid 4242"), ("pid", "4242"))
+        self.assertEqual(parse_query("", "trend 7d cpu"), ("trend", "7d cpu"))
+        self.assertEqual(parse_query("group", "mem chrome"), ("group", "mem chrome"))
+
+    def test_trend_service_group_parsing(self) -> None:
+        now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        parsed, metric, valid = parse_trend_argument("7d disk", now)
+        self.assertTrue(valid)
+        self.assertEqual(metric, "disk")
+        self.assertEqual(parsed[3], "7d")  # type: ignore[index]
+        parsed, metric, valid = parse_trend_argument("cpu 24h", now)
+        self.assertTrue(valid)
+        self.assertEqual(metric, "cpu")
+        self.assertEqual(parsed[3], "24h")  # type: ignore[index]
+        parsed, metric, valid = parse_trend_argument("", now)
+        self.assertTrue(valid)
+        self.assertEqual(metric, "cpu")
+        self.assertEqual(parsed[3], "24h")  # type: ignore[index]
+        self.assertFalse(parse_trend_argument("7d cpu extra", now)[2])
+        self.assertEqual(parse_service_argument("running docker"), ("running", "docker"))
+        self.assertEqual(parse_service_argument("stopped"), ("stopped", ""))
+        self.assertEqual(parse_service_argument("spool"), ("all", "spool"))
+        self.assertEqual(parse_service_argument("运行中 网络"), ("running", "网络"))
+        self.assertEqual(parse_group_argument("mem chrome"), ("memory", "chrome"))
+        self.assertEqual(parse_group_argument("chrome"), ("cpu", "chrome"))
+        self.assertEqual(parse_group_argument("net"), ("network", ""))
+
+    def test_history_sort_parsing(self) -> None:
+        now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        kind, _moment, parsed, sort_by = parse_history_argument("7d mem", now)
+        self.assertEqual(kind, "range")
+        self.assertEqual(sort_by, "memory")
+        self.assertEqual(parsed[3], "7d")  # type: ignore[index]
+        kind, _moment, _parsed, sort_by = parse_history_argument("2026-12-13 14:30", now)
+        self.assertEqual(kind, "moment")
+        self.assertEqual(sort_by, "cpu")
+        self.assertEqual(parse_history_argument("7d foo", now)[0], "invalid")
+        self.assertEqual(parse_history_argument("mem", now)[0], "range")
 
     def test_history_range(self) -> None:
         now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -324,6 +482,12 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(fmt_mib_compact(512), "512M")
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
         self.assertEqual(fmt_mib_compact(None), "—")
+        self.assertEqual(fmt_quantity(0.25, "percent"), "0.2%")
+        self.assertEqual(fmt_quantity(64 * 1024**3, "bytes"), "64.0 GiB")
+        self.assertEqual(fmt_quantity(2048, "bytesPerSecond"), "2.0 KiB/s")
+        self.assertEqual(fmt_quantity(65.4, "celsius"), "65.4 °C")
+        self.assertEqual(fmt_quantity(4139, "megahertz"), "4.1 GHz")
+        self.assertEqual(fmt_quantity(None, "percent"), "—")
 
     def test_find_executable_configured_missing(self) -> None:
         self.assertIsNone(find_argus_executable(r"C:\definitely\missing\argus.exe"))
@@ -477,7 +641,7 @@ class TestQueries(unittest.TestCase):
         self.assertIsNone(history_moment("25:99", now))
 
     def test_services_and_startup(self) -> None:
-        plugin, api, _ = make_plugin()
+        plugin, api, calls = make_plugin()
         response = run_query(plugin, "spool", command="services")
         self.assertEqual(response.layout.result_preview_width_ratio, 0.45)
         self.assertEqual(response.results[0].title, "Print Spooler")
@@ -488,6 +652,17 @@ class TestQueries(unittest.TestCase):
             response.results[0].group,
             api.tr("group.services", total=240, running=120),
         )
+        self.assertEqual(calls[0][0], "list_services")
+        self.assertEqual(calls[0][1], {"state": "all", "limit": 300, "nameContains": "spool"})
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "running", command="services")
+        self.assertEqual(response.results[0].title, "Print Spooler")
+        self.assertEqual(calls[0][1], {"state": "running", "limit": 300})
+
+        plugin, api, calls = make_plugin()
+        run_query(plugin, "stopped docker", command="services")
+        self.assertEqual(calls[0][1], {"state": "stopped", "limit": 300, "nameContains": "docker"})
 
         plugin, api, _ = make_plugin()
         response = run_query(plugin, "argus", command="startup")
@@ -496,6 +671,140 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(response.results[0].group, api.tr("group.startup"))
         self.assertEqual(response.results[0].tails[0].text, api.tr("startup.enabled"))
         self.assertEqual(response.results[0].preview.preview_data, "")
+
+    def test_trend(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "", command="trend")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.5)
+        self.assertEqual([tool for tool, _ in calls], ["list_history_metrics", "get_history_series"])
+        self.assertEqual(calls[1][1]["keys"], ["cpu"])
+        self.assertEqual(calls[1][1]["points"], 24)
+        summary = response.results[0]
+        self.assertEqual(
+            summary.title,
+            api.tr("history.trend.title", metric=api.tr("resource.cpu"), label=api.tr("history.range.24h")),
+        )
+        self.assertFalse(summary.preview.default_hidden)
+        self.assertIn("█", summary.preview.preview_data)
+        self.assertIn("shutdown", summary.preview.preview_data)
+        self.assertEqual(summary.group, api.tr("group.history_trend"))
+        self.assertEqual(summary.actions[1].id, "view_history_processes")
+        bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
+        self.assertEqual(bucket.tails[0].text, api.tr("history.trend.tail_mean", value="7.2%"))
+        self.assertEqual(bucket.tails[1].text, api.tr("history.trend.tail_max", value="42.9%"))
+        gap_results = [result for result in response.results if result.title == api.tr("history.trend.gap_title")]
+        self.assertEqual(len(gap_results), 1)
+        self.assertIn("shutdown", gap_results[0].sub_title)
+
+    def test_trend_multi_key_and_unavailable(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "7d disk", command="trend")
+        self.assertEqual(calls[1][1]["keys"], ["diskRead", "diskWrite"])
+        self.assertEqual(
+            response.results[0].title, api.tr("history.trend.title", metric=api.tr("resource.disk"), label=api.tr("history.range.7d"))
+        )
+        bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
+        self.assertIn(api.tr("history.trend.key.read"), bucket.sub_title)
+        self.assertIn(api.tr("history.trend.key.write"), bucket.sub_title)
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "battery", command="trend")
+        self.assertEqual(response.results[0].title, api.tr("history.trend.unavailable_title"))
+        self.assertEqual([tool for tool, _ in calls], ["list_history_metrics"])
+
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "7d cpu extra", command="trend")
+        self.assertEqual(response.results[0].title, api.tr("history.trend.invalid_title"))
+
+    def test_history_sort(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "7d mem", command="history")
+        self.assertEqual([tool for tool, _ in calls], ["get_history_processes", "find_history_events"])
+        self.assertEqual(calls[0][1]["sortBy"], "memory")
+        summary = response.results[0]
+        self.assertIn(
+            api.tr("history.summary.sort_suffix", resource=api.tr("resource.memory")),
+            summary.sub_title,
+        )
+        action_ids = [action.id for action in summary.actions]
+        self.assertIn("history_sort_memory", action_ids)
+        memory_action = next(action for action in summary.actions if action.id == "history_sort_disk")
+        self.assertEqual(memory_action.name, api.tr("action.history_sort", resource=api.tr("resource.disk")))
+        program = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertEqual(program.tails[0].text, api.tr("history.process.tail_memory_peak", value="4.0 GiB"))
+        self.assertEqual(
+            program.group,
+            api.tr("group.history_top_sorted", resource=api.tr("resource.memory")),
+        )
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "disk", command="history")
+        self.assertEqual(calls[0][1]["sortBy"], "disk")
+        program = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertEqual(
+            program.tails[0].text,
+            api.tr("history.process.tail_disk", read="1.0 GiB", write="512 MiB"),
+        )
+
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "7d foo", command="history")
+        self.assertEqual(response.results[0].title, api.tr("history.invalid_title"))
+
+    def test_group_processes(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "", command="group")
+        self.assertEqual(calls[0], ("list_processes", {"sortBy": "cpu", "limit": 15, "byName": True}))
+        result = response.results[0]
+        self.assertEqual(result.title, "chrome.exe")
+        self.assertEqual(result.sub_title, api.tr("group.item_subtitle", count=12))
+        self.assertEqual(result.group, api.tr("group.grouped", groups=4, matched=16))
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [api.tr("process.tail_cpu", value="12.5%"), api.tr("process.tail_memory", value="2.0G")],
+        )
+        self.assertEqual([action.id for action in result.actions], ["open_argus", "search_same_name", "copy_program_name"])
+        self.assertIn("12", result.preview.preview_data)
+
+        plugin, api, calls = make_plugin()
+        run_query(plugin, "mem chrome", command="group")
+        self.assertEqual(
+            calls[0],
+            ("list_processes", {"sortBy": "memory", "limit": 15, "byName": True, "nameContains": "chrome"}),
+        )
+
+    def test_history_moment_curated_fields_and_most_processes(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "2026-12-13 14:30", command="history")
+        self.assertEqual([tool for tool, _ in calls], ["get_history_moment"])
+        summary = response.results[0]
+        self.assertEqual(
+            summary.sub_title, "CPU 80.0% · " + api.tr("history.moment.memory_summary", used="21.5 GiB", total="63.9 GiB") + " · GPU 12.0%"
+        )
+        self.assertNotIn("disk.deadbeef.read", summary.sub_title)
+        self.assertNotIn("nic.deadbeef.receive", summary.sub_title)
+        self.assertIn("62.5 °C", summary.preview.preview_data)
+        self.assertIn("552.2 KiB/s", summary.preview.preview_data)
+        most_group = api.tr("group.history_most_processes")
+        most_results = [result for result in response.results if result.group == most_group]
+        self.assertEqual([result.title for result in most_results], ["svchost.exe", "chrome.exe"])
+        self.assertEqual(most_results[0].sub_title, api.tr("history.moment.most_processes_subtitle", count=85))
+
+    def test_overview_extended_fields(self) -> None:
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "")
+        cpu_result = next(result for result in response.results if result.title.startswith("CPU "))
+        disk_result = next(result for result in response.results if result.title.startswith("Disk "))
+        network_result = next(result for result in response.results if result.title.startswith("Network "))
+        processes_result = next(result for result in response.results if result.title == api.tr("overview.processes.title", count=320))
+        self.assertIn(api.tr("overview.cpu.throttling", state=api.tr("generic.no")), cpu_result.preview.preview_data)
+        self.assertIn("SSD", disk_result.preview.preview_data)
+        self.assertIn("1.8 TiB", disk_result.preview.preview_data)
+        self.assertIn("Response 0.1 ms", disk_result.preview.preview_data)
+        self.assertIn("Temp 29.0 °C", disk_result.preview.preview_data)
+        self.assertIn("Ethernet", network_result.preview.preview_data)
+        self.assertIn("Link 1000 Mbps", network_result.preview.preview_data)
+        self.assertIn("12-13 16:14", processes_result.preview.preview_data)
+        self.assertIn("12-14 21:56", processes_result.preview.preview_data)
 
     def test_argus_not_running_error(self) -> None:
         plugin, api, _ = make_plugin()
@@ -535,11 +844,7 @@ class TestQueries(unittest.TestCase):
                 overview = run_query(plugin, "")
                 self.assertEqual(overview.results[0].group, api.tr("group.system_overview"))
                 self.assertEqual(overview.results[0].tails, [])
-                memory = next(
-                    result
-                    for result in overview.results
-                    if result.title == api.tr("overview.memory.title", percent="50.0%")
-                )
+                memory = next(result for result in overview.results if result.title == api.tr("overview.memory.title", percent="50.0%"))
                 self.assertEqual(memory.tails[0].text, api.tr("overview.memory.tail_cache", value="8.0G"))
 
                 search = run_query(plugin, "chrome")
@@ -558,6 +863,13 @@ class TestQueries(unittest.TestCase):
 
                 history = run_query(plugin, "yesterday", command="history")
                 self.assertEqual(history.results[0].group, api.tr("group.history"))
+
+                trend = run_query(plugin, "7d cpu", command="trend")
+                self.assertEqual(trend.results[0].group, api.tr("group.history_trend"))
+
+                grouped = run_query(plugin, "", command="group")
+                self.assertEqual(grouped.results[0].title, "chrome.exe")
+                self.assertEqual(grouped.results[0].group, api.tr("group.grouped", groups=4, matched=16))
 
 
 FAKE_BRIDGE = """#!/usr/bin/env python3
@@ -636,8 +948,14 @@ class TestI18n(unittest.TestCase):
                     ("chrome", ""),
                     ("4242", "pid"),
                     ("yesterday", "history"),
+                    ("7d mem", "history"),
                     ("2026-12-13 14:30", "history"),
+                    ("", "trend"),
+                    ("7d disk", "trend"),
                     ("spool", "services"),
+                    ("running", "services"),
+                    ("", "group"),
+                    ("mem chrome", "group"),
                     ("argus", "startup"),
                     ("", "help"),
                 ]

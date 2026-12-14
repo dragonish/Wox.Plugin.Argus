@@ -78,6 +78,96 @@ RESOURCE_KEYS = {
     "network": "resource.network",
 }
 
+HISTORY_SORT_ALIASES = {
+    "cpu": "cpu",
+    "peak": "cpuPeak",
+    "cpupeak": "cpuPeak",
+    "mem": "memory",
+    "memory": "memory",
+    "disk": "disk",
+    "net": "network",
+    "network": "network",
+    "gpu": "gpu",
+}
+HISTORY_SORT_QUERY_TOKENS = {
+    "cpu": "cpu",
+    "cpuPeak": "peak",
+    "memory": "mem",
+    "disk": "disk",
+    "network": "net",
+    "gpu": "gpu",
+}
+HISTORY_SORT_RESOURCE_KEYS = {
+    "cpu": "resource.cpu",
+    "cpuPeak": "resource.cpu_peak",
+    "memory": "resource.memory",
+    "disk": "resource.disk",
+    "network": "resource.network",
+    "gpu": "resource.gpu",
+}
+
+TREND_METRIC_ALIASES = {
+    "cpu": "cpu",
+    "temp": "temp",
+    "temperature": "temp",
+    "power": "power",
+    "mem": "mem",
+    "memory": "mem",
+    "gpu": "gpu",
+    "disk": "disk",
+    "net": "net",
+    "network": "net",
+    "battery": "battery",
+}
+TREND_METRIC_PRESETS = {
+    "cpu": ["cpu"],
+    "temp": ["cpuTemp"],
+    "power": ["cpuPower"],
+    "mem": ["memUsed"],
+    "gpu": ["gpu"],
+    "disk": ["diskRead", "diskWrite"],
+    "net": ["netReceive", "netSend"],
+    "battery": ["battery"],
+}
+TREND_METRIC_LABEL_KEYS = {
+    "cpu": "resource.cpu",
+    "temp": "resource.cpu_temperature",
+    "power": "history.trend.metric.power",
+    "mem": "resource.memory",
+    "gpu": "resource.gpu",
+    "disk": "resource.disk",
+    "net": "resource.network",
+    "battery": "history.trend.metric.battery",
+}
+TREND_KEY_LABEL_KEYS = {
+    "diskRead": "history.trend.key.read",
+    "diskWrite": "history.trend.key.write",
+    "netReceive": "label.receive",
+    "netSend": "label.send",
+}
+
+SERVICE_STATE_ALIASES = {
+    "all": "all",
+    "running": "running",
+    "stopped": "stopped",
+    "全部": "all",
+    "运行中": "running",
+    "已停止": "stopped",
+}
+
+MOMENT_SYSTEM_UNITS = {
+    "cpu": "percent",
+    "cpuTemp": "celsius",
+    "cpuPower": "watts",
+    "memUsed": "bytes",
+    "memTotal": "bytes",
+    "gpu": "percent",
+    "diskRead": "bytesPerSecond",
+    "diskWrite": "bytesPerSecond",
+    "netReceive": "bytesPerSecond",
+    "netSend": "bytesPerSecond",
+}
+
 ERROR_MESSAGE_KEYS = {
     "connection_lost": "error.connection_lost",
     "invalid_response": "error.invalid_response",
@@ -368,6 +458,84 @@ def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
     return f"{down_label} {fmt_kibps(down)} · {up_label} {fmt_kibps(up)}"
 
 
+def fmt_quantity(value: Any, unit: str) -> str:
+    """Format a metric value using the unit names Argus reports."""
+    number = _num(value)
+    if number is None:
+        return "—"
+    if unit == "percent":
+        return f"{number:.1f}%"
+    if unit == "bytes":
+        if abs(number) >= 1024**3:
+            return f"{number / 1024**3:.1f} GiB"
+        if abs(number) >= 1024**2:
+            return f"{number / 1024**2:.1f} MiB"
+        if abs(number) >= 1024:
+            return f"{number / 1024:.1f} KiB"
+        return f"{number:.0f} B"
+    if unit == "bytesPerSecond":
+        if abs(number) >= 1024**2:
+            return f"{number / 1024**2:.1f} MiB/s"
+        if abs(number) >= 1024:
+            return f"{number / 1024:.1f} KiB/s"
+        return f"{number:.0f} B/s"
+    if unit == "celsius":
+        return f"{number:.1f} °C"
+    if unit == "watts":
+        return f"{number:.1f} W"
+    if unit == "milliwatts":
+        if abs(number) >= 1000:
+            return f"{number / 1000:.1f} W"
+        return f"{number:.0f} mW"
+    if unit == "volts":
+        return f"{number:.1f} V"
+    if unit == "megahertz":
+        if abs(number) >= 1000:
+            return f"{number / 1000:.1f} GHz"
+        return f"{number:.0f} MHz"
+    if unit == "rpm":
+        return f"{number:.0f} rpm"
+    if unit == "milliseconds":
+        return f"{number:.1f} ms"
+    if unit == "count":
+        return f"{number:.0f}"
+    if number == int(number):
+        return f"{number:.0f}"
+    return f"{number:.1f}"
+
+
+def fmt_size_gib(value: Any) -> str:
+    number = _num(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 1024:
+        return f"{number / 1024:.1f} TiB"
+    return f"{number:.1f} GiB"
+
+
+def fmt_iso_time(text: Any, *, with_date: bool = True) -> str:
+    raw = str(text or "")
+    if not raw:
+        return "—"
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+    return f"{parsed:%m-%d %H:%M}" if with_date else f"{parsed:%H:%M}"
+
+
+def fmt_duration_seconds(seconds: Any) -> tuple[str, float]:
+    """Return (unit_key, value) describing a bucket width."""
+    number = _num(seconds)
+    if number is None or number <= 0:
+        return "seconds", 0
+    if number >= 3600:
+        return "hours", number / 3600
+    if number >= 60:
+        return "minutes", number / 60
+    return "seconds", number
+
+
 def expand_path(path: str) -> str:
     """Expand %VAR% placeholders Argus leaves in paths; keep <user> as is."""
     return os.path.expandvars(path)
@@ -464,13 +632,13 @@ def open_in_explorer(path: str) -> None:
 
 def parse_query(command: str, search: str) -> tuple[str, str]:
     """Return (mode, argument). Modes: overview, sort:<key>, search, pid,
-    history, services, startup, help."""
+    history, trend, services, group, startup, help."""
     command = (command or "").strip().lower()
     search = (search or "").strip()
     if command:
         if command in SORT_COMMANDS:
             return f"sort:{SORT_COMMANDS[command]}", search
-        if command in ("history", "services", "service", "startup", "pid", "help"):
+        if command in ("history", "trend", "services", "service", "group", "startup", "pid", "help"):
             mode = "services" if command == "service" else command
             return mode, search
         return "search", f"{command} {search}".strip()
@@ -482,37 +650,132 @@ def parse_query(command: str, search: str) -> tuple[str, str]:
     rest = rest.strip()
     if head in SORT_COMMANDS:
         return f"sort:{SORT_COMMANDS[head]}", rest
-    if head in ("history", "services", "service", "startup", "pid", "help"):
+    if head in ("history", "trend", "services", "service", "group", "startup", "pid", "help"):
         mode = "services" if head == "service" else head
         return mode, rest
     return "search", search
 
 
-def history_range(argument: str, now: datetime | None = None) -> tuple[datetime, datetime, str] | None:
-    """Parse a history argument into (from, to, label); label is a translation key or date."""
+def parse_history_range(
+    argument: str,
+    now: datetime | None = None,
+    default: str = "yesterday",
+) -> tuple[datetime, datetime, str, str] | None:
+    """Parse a time range into (from, to, label, canonical_token)."""
     now = now or datetime.now().astimezone()
     text = argument.strip().lower()
+    token = text or default
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if text in ("", "yesterday", "昨天"):
-        return today - timedelta(days=1), today, "history.range.yesterday"
-    if text in ("today", "今天"):
-        return today, now, "history.range.today"
-    if text in ("7d", "week", "一周", "7天"):
-        return now - timedelta(days=7), now, "history.range.7d"
-    if text in ("30d", "month", "一个月", "30天"):
-        return now - timedelta(days=30), now, "history.range.30d"
-    if text in ("1h", "hour", "一小时"):
-        return now - timedelta(hours=1), now, "history.range.1h"
-    if text in ("24h", "一天"):
-        return now - timedelta(hours=24), now, "history.range.24h"
+    if token in ("yesterday", "昨天"):
+        return today - timedelta(days=1), today, "history.range.yesterday", "yesterday"
+    if token in ("today", "今天"):
+        return today, now, "history.range.today", "today"
+    if token in ("7d", "week", "一周", "7天"):
+        return now - timedelta(days=7), now, "history.range.7d", "7d"
+    if token in ("30d", "month", "一个月", "30天"):
+        return now - timedelta(days=30), now, "history.range.30d", "30d"
+    if token in ("1h", "hour", "一小时"):
+        return now - timedelta(hours=1), now, "history.range.1h", "1h"
+    if token in ("24h", "一天"):
+        return now - timedelta(hours=24), now, "history.range.24h", "24h"
     date_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})", text)
     if date_match:
         try:
             day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=now.tzinfo)
         except ValueError:
             return None
-        return day, day + timedelta(days=1), text
+        return day, day + timedelta(days=1), text, text
     return None
+
+
+def history_range(argument: str, now: datetime | None = None) -> tuple[datetime, datetime, str] | None:
+    """Parse a history argument into (from, to, label); label is a translation key or date."""
+    parsed = parse_history_range(argument, now)
+    if parsed is None:
+        return None
+    start, end, label, _token = parsed
+    return start, end, label
+
+
+def parse_history_argument(
+    argument: str,
+    now: datetime | None = None,
+) -> tuple[str, datetime | None, tuple[datetime, datetime, str, str] | None, str]:
+    """Parse `[range] [sort]` history input.
+
+    Returns (kind, moment, range_tuple, sort_by), where kind is
+    'moment', 'range' or 'invalid'.
+    """
+    moment = history_moment(argument, now)
+    if moment is not None and history_range(argument, now) is None:
+        return "moment", moment, None, "cpu"
+
+    tokens = argument.split()
+    sort_tokens: list[str] = []
+    range_tokens: list[str] = []
+    for token in tokens:
+        lowered = token.lower()
+        if lowered in HISTORY_SORT_ALIASES:
+            sort_tokens.append(lowered)
+        else:
+            range_tokens.append(token)
+    if len(sort_tokens) > 1:
+        return "invalid", None, None, "cpu"
+    sort_by = HISTORY_SORT_ALIASES[sort_tokens[0]] if sort_tokens else "cpu"
+    parsed = parse_history_range(" ".join(range_tokens), now)
+    if parsed is None:
+        return "invalid", None, None, sort_by
+    return "range", None, parsed, sort_by
+
+
+def parse_trend_argument(
+    argument: str,
+    now: datetime | None = None,
+) -> tuple[tuple[datetime, datetime, str, str] | None, str, bool]:
+    """Parse `[range] [metric]` input.
+
+    Returns (range_tuple, metric_input, valid). metric_input may be a preset
+    alias or a raw metric key returned by list_history_metrics.
+    """
+    tokens = argument.split()
+    range_token = ""
+    metric_token = ""
+    for token in tokens:
+        lowered = token.lower()
+        if lowered in TREND_METRIC_ALIASES and not metric_token:
+            metric_token = lowered
+        elif parse_history_range(token, now) is not None and not range_token:
+            range_token = token.lower()
+        elif not metric_token:
+            metric_token = token
+        else:
+            return None, metric_token, False
+    parsed = parse_history_range(range_token, now, default="24h")
+    if parsed is None:
+        return None, metric_token, False
+    return parsed, metric_token or "cpu", True
+
+
+def parse_service_argument(argument: str) -> tuple[str, str]:
+    """Return (state, name_filter) from `[running|stopped|all] [name]`."""
+    parts = argument.strip().split(None, 1)
+    if parts and parts[0].lower() in SERVICE_STATE_ALIASES:
+        state = SERVICE_STATE_ALIASES[parts[0].lower()]
+        name_filter = parts[1].strip() if len(parts) > 1 else ""
+        return state, name_filter
+    return "all", argument.strip()
+
+
+def parse_group_argument(argument: str) -> tuple[str, str]:
+    """Return (sort_by, name_filter) from `[cpu|mem|gpu|disk|net] [name]`."""
+    parts = argument.strip().split(None, 1)
+    if parts and parts[0].lower() in HISTORY_SORT_ALIASES:
+        sort_by = HISTORY_SORT_ALIASES[parts[0].lower()]
+        if sort_by == "cpuPeak":
+            sort_by = "cpu"
+        name_filter = parts[1].strip() if len(parts) > 1 else ""
+        return sort_by, name_filter
+    return "cpu", argument.strip()
 
 
 def history_moment(argument: str, now: datetime | None = None) -> datetime | None:
@@ -622,6 +885,17 @@ class ArgusPlugin(Plugin):
     def _evict(self, tool: str, arguments: dict[str, Any]) -> None:
         cache_key = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=False)
         self._cache.pop(cache_key, None)
+
+    async def _history_metrics(self, ctx: Context) -> dict[str, dict[str, Any]]:
+        answer = await self._call(ctx, "list_history_metrics", {}, cache_ttl=60.0)
+        metrics: dict[str, dict[str, Any]] = {}
+        for metric in answer.get("metrics") or []:
+            if not isinstance(metric, dict):
+                continue
+            key = str(metric.get("key") or "")
+            if key:
+                metrics[key] = metric
+        return metrics
 
     # -- shared actions ------------------------------------------------------
 
@@ -776,8 +1050,12 @@ class ArgusPlugin(Plugin):
                 results = await self._pid_results(ctx, tr, argument)
             elif mode == "history":
                 results = await self._history_results(ctx, tr, argument)
+            elif mode == "trend":
+                results = await self._trend_results(ctx, tr, argument)
             elif mode == "services":
                 results = await self._service_results(ctx, tr, argument)
+            elif mode == "group":
+                results = await self._group_results(ctx, tr, argument)
             elif mode == "startup":
                 results = await self._startup_results(ctx, tr, argument)
             else:
@@ -787,7 +1065,12 @@ class ArgusPlugin(Plugin):
         except Exception as exc:  # noqa: BLE001 - never leave the user with an empty list
             await self.api.log(ctx, LogLevel.ERROR, f"argus plugin query failed: {exc!r}")
             results = await self._error_results(ctx, tr, ArgusError("internal_error", error=str(exc)))
-        ratio = DETAIL_PREVIEW_WIDTH_RATIO if mode == "pid" else LIST_PREVIEW_WIDTH_RATIO
+        if mode == "pid":
+            ratio = DETAIL_PREVIEW_WIDTH_RATIO
+        elif mode == "trend":
+            ratio = 0.5
+        else:
+            ratio = LIST_PREVIEW_WIDTH_RATIO
         return QueryResponse(
             results=results,
             layout=QueryLayout(result_preview_width_ratio=ratio),
@@ -857,7 +1140,9 @@ class ArgusPlugin(Plugin):
             ("argus cpu / mem / gpu / disk / net", "help.sort"),
             ("argus pid 1234", "help.pid"),
             ("argus history", "help.history"),
+            ("argus trend", "help.trend"),
             ("argus services", "help.services"),
+            ("argus group", "help.group"),
             ("argus startup", "help.startup"),
         ]
         try_it = await tr.text("action.try_it")
@@ -927,6 +1212,19 @@ class ArgusPlugin(Plugin):
             cpu_subtitle += f" · {cpu.get('clockMHz')} MHz"
         if cpu.get("packageCelsius") is not None:
             cpu_subtitle += f" · {fmt_percent(cpu.get('packageCelsius')).replace('%', '°C')}"
+        cpu_preview = await tr.text(
+            "overview.cpu.preview",
+            name=md_escape(cpu_name),
+            usage=fmt_percent(cpu.get("usagePercent")),
+            kernel=fmt_percent(cpu.get("kernelPercent")),
+            busiest=fmt_percent(cpu.get("busiestLogicalProcessorPercent")),
+            clock=cpu.get("clockMHz") or "—",
+            temperature=cpu.get("packageCelsius") if cpu.get("packageCelsius") is not None else "—",
+            watts=cpu.get("packageWatts") if cpu.get("packageWatts") is not None else "—",
+        )
+        if cpu.get("thermalThrottling") is not None:
+            throttling = await tr.text("generic.yes" if cpu.get("thermalThrottling") else "generic.no")
+            cpu_preview += "\n" + await tr.text("overview.cpu.throttling", state=throttling)
         add(
             Result(
                 title=f"CPU {fmt_percent(cpu.get('usagePercent'))}",
@@ -934,19 +1232,7 @@ class ArgusPlugin(Plugin):
                 icon=icon(),
                 group=group_overview,
                 group_score=100,
-                preview=markdown_preview(
-                    await tr.text(
-                        "overview.cpu.preview",
-                        name=md_escape(cpu_name),
-                        usage=fmt_percent(cpu.get("usagePercent")),
-                        kernel=fmt_percent(cpu.get("kernelPercent")),
-                        busiest=fmt_percent(cpu.get("busiestLogicalProcessorPercent")),
-                        clock=cpu.get("clockMHz") or "—",
-                        temperature=cpu.get("packageCelsius") if cpu.get("packageCelsius") is not None else "—",
-                        watts=cpu.get("packageWatts") if cpu.get("packageWatts") is not None else "—",
-                    ),
-                    hidden=True,
-                ),
+                preview=markdown_preview(cpu_preview, hidden=True),
                 actions=[open_argus, await sort_action("sort_cpu", "resource.cpu", "argus cpu")],
             )
         )
@@ -1011,15 +1297,32 @@ class ArgusPlugin(Plugin):
         for d in disks:
             model = str(d.get("model") or disk_label)
             volumes = ", ".join(str(volume) for volume in d.get("volumes") or []) or no_volumes
-            disk_lines_list.append(
-                await tr.text(
-                    "overview.disk.line",
-                    model=md_escape(model),
-                    volumes=volumes,
-                    active=fmt_percent(d.get("activePercent")),
-                    traffic=fmt_pair(d.get("readKiBps"), d.get("writeKiBps"), read_label, write_label),
-                )
+            disk_line = await tr.text(
+                "overview.disk.line",
+                model=md_escape(model),
+                volumes=volumes,
+                active=fmt_percent(d.get("activePercent")),
+                traffic=fmt_pair(d.get("readKiBps"), d.get("writeKiBps"), read_label, write_label),
             )
+            disk_extra: list[str] = []
+            ssd = d.get("ssd")
+            size_gib = _num(d.get("sizeGiB"))
+            if isinstance(ssd, bool) or size_gib is not None:
+                kind = ""
+                if isinstance(ssd, bool):
+                    kind = await tr.text("overview.disk.kind_ssd" if ssd else "overview.disk.kind_hdd")
+                if size_gib is not None:
+                    size_text = fmt_size_gib(size_gib)
+                    kind = await tr.text("overview.disk.kind_size", kind=kind, size=size_text) if kind else size_text
+                if kind:
+                    disk_extra.append(kind)
+            if _num(d.get("responseMs")) is not None:
+                disk_extra.append(await tr.text("overview.disk.response_part", value=fmt_quantity(d.get("responseMs"), "milliseconds")))
+            if _num(d.get("celsius")) is not None:
+                disk_extra.append(await tr.text("overview.disk.temp_part", value=fmt_quantity(d.get("celsius"), "celsius")))
+            if disk_extra:
+                disk_line += " · " + " · ".join(disk_extra)
+            disk_lines_list.append(disk_line)
             disk_subtitle_items.append(
                 await tr.text(
                     "overview.disk.subtitle_item",
@@ -1050,13 +1353,23 @@ class ArgusPlugin(Plugin):
         adapter_names: list[str] = []
         for n in adapters:
             adapter_name = str(n.get("description") or n.get("name") or adapter_label)
-            net_lines_list.append(
-                await tr.text(
-                    "overview.network.line",
-                    name=md_escape(adapter_name),
-                    traffic=fmt_pair(n.get("receiveKiBps"), n.get("sendKiBps"), receive_label, send_label),
-                )
+            net_line = await tr.text(
+                "overview.network.line",
+                name=md_escape(adapter_name),
+                traffic=fmt_pair(n.get("receiveKiBps"), n.get("sendKiBps"), receive_label, send_label),
             )
+            net_extra: list[str] = []
+            kind = str(n.get("kind") or "").lower()
+            if kind:
+                kind_key = f"overview.network.kind.{kind}"
+                kind_label = await tr.text(kind_key)
+                net_extra.append(kind_label if kind_label != kind_key else kind)
+            link_mbps = _num(n.get("linkMbps"))
+            if link_mbps is not None:
+                net_extra.append(await tr.text("overview.network.link_part", value=f"{link_mbps:g}"))
+            if net_extra:
+                net_line += " · " + " · ".join(net_extra)
+            net_lines_list.append(net_line)
             adapter_names.append(adapter_name)
         net_lines = "\n".join(net_lines_list)
         add(
@@ -1077,6 +1390,22 @@ class ArgusPlugin(Plugin):
         processes_info = overview.get("processes") or {}
         history = overview.get("history") or {}
         recording = await tr.text("overview.processes.history_on" if history.get("recording") else "overview.processes.history_off")
+        processes_preview_lines = [
+            await tr.text("overview.processes.preview_title"),
+            "",
+            await tr.text(
+                "overview.processes.preview_recording",
+                state=await tr.text("overview.processes.preview_on" if history.get("recording") else "overview.processes.preview_off"),
+            ),
+        ]
+        if history.get("recording") and (history.get("from") or history.get("to")):
+            processes_preview_lines.append(
+                await tr.text(
+                    "overview.processes.preview_range",
+                    start=fmt_iso_time(history.get("from")),
+                    end=fmt_iso_time(history.get("to")),
+                )
+            )
         add(
             Result(
                 title=await tr.text("overview.processes.title", count=processes_info.get("count") or "—"),
@@ -1090,6 +1419,7 @@ class ArgusPlugin(Plugin):
                 icon=icon(),
                 group=group_overview,
                 group_score=100,
+                preview=markdown_preview("\n".join(processes_preview_lines), hidden=True),
                 actions=[
                     open_argus,
                     self._change_query_action(
@@ -1211,6 +1541,8 @@ class ArgusPlugin(Plugin):
             "cpu": ("cpu", "memory"),
             "memory": ("memory", "cpu"),
             "gpu": ("gpu", "vram", "cpu", "memory"),
+            "disk": ("disk", "cpu"),
+            "network": ("network", "cpu"),
         }
         order = profiles.get(mode, profiles["cpu"])
         tails: list[ResultTail] = []
@@ -1235,6 +1567,23 @@ class ArgusPlugin(Plugin):
                         tooltip=await tr.text("process.tail_vram", value=fmt_mib(vram)),
                     )
                 )
+            elif metric == "disk":
+                read = _num(row.get("diskReadKiBps"))
+                write = _num(row.get("diskWriteKiBps"))
+                if read is not None or write is not None:
+                    tails.append(
+                        tail(
+                            await tr.text(
+                                "process.tail_disk",
+                                read=fmt_kibps(row.get("diskReadKiBps")),
+                                write=fmt_kibps(row.get("diskWriteKiBps")),
+                            )
+                        )
+                    )
+            elif metric == "network":
+                network = _num(row.get("networkKiBps"))
+                if network is not None:
+                    tails.append(tail(await tr.text("process.tail_network", value=fmt_kibps(network))))
         return tails
 
     async def _process_result(
@@ -1438,13 +1787,79 @@ class ArgusPlugin(Plugin):
 
     # -- history -------------------------------------------------------------
 
+    async def _history_process_tails(self, tr: Translator, row: dict[str, Any], sort_by: str) -> list[ResultTail]:
+        tails: list[ResultTail] = []
+        cpu_avg = _num(row.get("cpuAveragePercent"))
+        cpu_peak = _num(row.get("cpuPeakPercent"))
+        gpu_avg = _num(row.get("gpuAveragePercent"))
+        memory_peak = _num(row.get("memoryPeakMiB"))
+        disk_read = _num(row.get("diskReadMiB"))
+        disk_write = _num(row.get("diskWriteMiB"))
+        network = _num(row.get("networkMiB"))
+
+        async def add_cpu() -> None:
+            if len(tails) < 2 and (cpu_avg is not None or cpu_peak is not None):
+                tails.append(
+                    tail(
+                        await tr.text(
+                            "history.process.tail_cpu",
+                            average=fmt_percent(row.get("cpuAveragePercent")),
+                            peak=fmt_percent(row.get("cpuPeakPercent")),
+                        )
+                    )
+                )
+
+        if sort_by == "cpu":
+            await add_cpu()
+            if len(tails) < 2 and gpu_avg is not None and gpu_avg > 0:
+                tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
+        elif sort_by == "cpuPeak":
+            if cpu_avg is not None or cpu_peak is not None:
+                tails.append(
+                    tail(
+                        await tr.text(
+                            "history.process.tail_cpu_peak",
+                            peak=fmt_percent(row.get("cpuPeakPercent")),
+                            average=fmt_percent(row.get("cpuAveragePercent")),
+                        )
+                    )
+                )
+            if len(tails) < 2 and gpu_avg is not None and gpu_avg > 0:
+                tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
+        elif sort_by == "memory":
+            if memory_peak is not None:
+                tails.append(tail(await tr.text("history.process.tail_memory_peak", value=fmt_mib(memory_peak))))
+            await add_cpu()
+        elif sort_by == "disk":
+            if disk_read is not None or disk_write is not None:
+                tails.append(
+                    tail(
+                        await tr.text(
+                            "history.process.tail_disk",
+                            read=fmt_mib(row.get("diskReadMiB")),
+                            write=fmt_mib(row.get("diskWriteMiB")),
+                        )
+                    )
+                )
+            await add_cpu()
+        elif sort_by == "network":
+            if network is not None:
+                tails.append(tail(await tr.text("history.process.tail_network", value=fmt_mib(network))))
+            await add_cpu()
+        elif sort_by == "gpu":
+            if gpu_avg is not None:
+                tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
+            await add_cpu()
+        else:
+            await add_cpu()
+        return tails
+
     async def _history_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
         executable = await self._executable(ctx)
-        moment = history_moment(argument)
-        if moment is not None and history_range(argument) is None:
+        kind, moment, parsed_range, sort_by = parse_history_argument(argument)
+        if kind == "moment" and moment is not None:
             return await self._history_moment_results(ctx, tr, executable, moment)
-        parsed = history_range(argument)
-        if parsed is None:
+        if kind != "range" or parsed_range is None:
             return [
                 Result(
                     title=await tr.text("history.invalid_title"),
@@ -1460,14 +1875,14 @@ class ArgusPlugin(Plugin):
                     ],
                 )
             ]
-        start, end, label = parsed
+        start, end, label, range_token = parsed_range
         if label.startswith("history.range."):
             label = await tr.text(label)
         limit = await self._limit(ctx)
         top = await self._call(
             ctx,
             "get_history_processes",
-            {"from": start.isoformat(timespec="seconds"), "to": end.isoformat(timespec="seconds"), "sortBy": "cpu", "limit": limit},
+            {"from": start.isoformat(timespec="seconds"), "to": end.isoformat(timespec="seconds"), "sortBy": sort_by, "limit": limit},
             cache_ttl=30.0,
         )
         events = await self._call(
@@ -1479,60 +1894,62 @@ class ArgusPlugin(Plugin):
         results: list[Result] = []
         score = 1000.0
         open_argus = await self._open_argus_action(tr, executable)
+        sort_resource_label = await tr.text(HISTORY_SORT_RESOURCE_KEYS.get(sort_by, "resource.cpu"))
 
         recorded = _num(top.get("recordedSeconds")) or 0
+        summary_subtitle = await tr.text(
+            "history.summary.subtitle",
+            start=f"{start:%Y-%m-%d %H:%M}",
+            end=f"{end:%Y-%m-%d %H:%M}",
+            hours=f"{recorded / 3600:.1f}",
+            count=top.get("listed") or 0,
+        )
+        summary_subtitle += await tr.text("history.summary.sort_suffix", resource=sort_resource_label)
+        summary_actions: list[ResultAction] = [open_argus]
+        for sort_key in ("cpu", "cpuPeak", "memory", "disk", "network", "gpu"):
+            sort_label = await tr.text(HISTORY_SORT_RESOURCE_KEYS[sort_key])
+            summary_actions.append(
+                self._change_query_action(
+                    f"history_sort_{sort_key}",
+                    await tr.text("action.history_sort", resource=sort_label),
+                    f"argus history {range_token} {HISTORY_SORT_QUERY_TOKENS[sort_key]}",
+                )
+            )
+        summary_actions.extend(
+            [
+                self._change_query_action(
+                    "history_today",
+                    await tr.text("action.view_today"),
+                    "argus history today",
+                ),
+                self._change_query_action(
+                    "history_7d",
+                    await tr.text("action.view_last_7_days"),
+                    "argus history 7d",
+                ),
+            ]
+        )
         results.append(
             Result(
                 title=await tr.text("history.summary.title", label=label),
-                sub_title=await tr.text(
-                    "history.summary.subtitle",
-                    start=f"{start:%Y-%m-%d %H:%M}",
-                    end=f"{end:%Y-%m-%d %H:%M}",
-                    hours=f"{recorded / 3600:.1f}",
-                    count=top.get("listed") or 0,
-                ),
+                sub_title=summary_subtitle,
                 icon=icon(),
                 score=score,
                 group=await tr.text("group.history"),
                 group_score=100,
                 preview=markdown_preview(await tr.text("history.note_preview"), hidden=True),
-                actions=[
-                    open_argus,
-                    self._change_query_action(
-                        "history_today",
-                        await tr.text("action.view_today"),
-                        "argus history today",
-                    ),
-                    self._change_query_action(
-                        "history_7d",
-                        await tr.text("action.view_last_7_days"),
-                        "argus history 7d",
-                    ),
-                ],
+                actions=summary_actions,
             )
         )
         score -= 1
         search_same_name = await tr.text("action.search_same_name")
         copy_program_name = await tr.text("action.copy_program_name")
-        group_top_programs = await tr.text("group.top_programs")
+        group_top_programs = await tr.text("group.history_top_sorted", resource=sort_resource_label)
         unknown_program = await tr.text("generic.unknown_program")
 
         for row in top.get("processes") or []:
             name = str(row.get("name") or unknown_program)
-            history_tails: list[ResultTail] = []
-            if _num(row.get("cpuAveragePercent")) is not None or _num(row.get("cpuPeakPercent")) is not None:
-                history_tails.append(
-                    tail(
-                        await tr.text(
-                            "history.process.tail_cpu",
-                            average=fmt_percent(row.get("cpuAveragePercent")),
-                            peak=fmt_percent(row.get("cpuPeakPercent")),
-                        )
-                    )
-                )
-            gpu_average = _num(row.get("gpuAveragePercent"))
-            if gpu_average is not None and gpu_average > 0:
-                history_tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_average))))
+            history_tails = await self._history_process_tails(tr, row, sort_by)
             results.append(
                 Result(
                     title=name,
@@ -1621,6 +2038,220 @@ class ArgusPlugin(Plugin):
             score -= 1
         return results
 
+    async def _trend_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        open_argus = await self._open_argus_action(tr, executable)
+        parsed, metric_input, valid = parse_trend_argument(argument)
+        if not valid or parsed is None:
+            return [
+                Result(
+                    title=await tr.text("history.trend.invalid_title"),
+                    sub_title=await tr.text("history.trend.invalid_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[
+                        open_argus,
+                        self._change_query_action("trend_default", await tr.text("action.try_it"), "argus trend"),
+                    ],
+                )
+            ]
+        start, end, label, range_token = parsed
+        if label.startswith("history.range."):
+            label = await tr.text(label)
+        metrics = await self._history_metrics(ctx)
+        metric_lookup = metric_input.lower()
+        preset_name = TREND_METRIC_ALIASES.get(metric_lookup)
+        if preset_name:
+            present_keys = [key for key in TREND_METRIC_PRESETS[preset_name] if key in metrics]
+            metric_label = await tr.text(TREND_METRIC_LABEL_KEYS[preset_name])
+        else:
+            present_keys = [metric_input] if metric_input in metrics else []
+            raw_label = str((metrics.get(metric_input) or {}).get("label") or "")
+            metric_label = raw_label or metric_input
+            preset_name = ""
+        if not present_keys:
+            return [
+                Result(
+                    title=await tr.text("history.trend.unavailable_title"),
+                    sub_title=await tr.text("history.trend.unavailable_subtitle", metric=metric_input),
+                    icon=icon(),
+                    score=1000,
+                    actions=[
+                        open_argus,
+                        self._change_query_action("trend_default", await tr.text("action.try_it"), "argus trend cpu"),
+                    ],
+                )
+            ]
+
+        answer = await self._call(
+            ctx,
+            "get_history_series",
+            {
+                "keys": present_keys,
+                "from": start.isoformat(timespec="seconds"),
+                "to": end.isoformat(timespec="seconds"),
+                "points": 24,
+            },
+            cache_ttl=30.0,
+        )
+        at = [str(value) for value in answer.get("at") or []]
+        series = answer.get("series") or {}
+        active_keys = [key for key in present_keys if isinstance(series.get(key), dict)]
+        if not active_keys:
+            return [
+                Result(
+                    title=await tr.text("history.trend.unavailable_title"),
+                    sub_title=await tr.text("history.trend.unavailable_subtitle", metric=metric_input),
+                    icon=icon(),
+                    score=1000,
+                    actions=[open_argus],
+                )
+            ]
+
+        key_labels: dict[str, str] = {}
+        for key in active_keys:
+            if len(active_keys) > 1 and key in TREND_KEY_LABEL_KEYS:
+                key_labels[key] = await tr.text(TREND_KEY_LABEL_KEYS[key])
+            elif len(active_keys) > 1:
+                key_labels[key] = str((metrics.get(key) or {}).get("label") or key)
+            else:
+                key_labels[key] = metric_label
+
+        duration_unit, duration_value = fmt_duration_seconds(answer.get("bucketSeconds"))
+        if duration_unit == "hours":
+            bucket_text = await tr.text("history.trend.duration_hours", value=f"{duration_value:.1f}")
+        elif duration_unit == "minutes":
+            bucket_text = await tr.text("history.trend.duration_minutes", value=f"{duration_value:.0f}")
+        else:
+            bucket_text = await tr.text("history.trend.duration_seconds", value=f"{duration_value:.0f}")
+
+        preview_lines = [await tr.text("history.trend.preview_title", label=md_escape(metric_label))]
+        for key in active_keys:
+            info = series.get(key) or {}
+            unit = str(info.get("unit") or (metrics.get(key) or {}).get("unit") or "")
+            means = info.get("mean") or []
+            peaks = info.get("max") or []
+            preview_lines.append("")
+            unit_suffix = f" ({unit})" if unit else ""
+            preview_lines.append(f"**{md_escape(key_labels[key])}**{unit_suffix}")
+            numeric_peaks = [abs(_num(value) or 0) for value in peaks]
+            scale = max(numeric_peaks, default=0) or 1
+            chart_lines: list[str] = []
+            for index, at_text in enumerate(at):
+                mean_value = means[index] if index < len(means) else None
+                peak_value = peaks[index] if index < len(peaks) else None
+                bar_length = max(0, min(10, round(10 * (abs(_num(peak_value) or 0) / scale))))
+                bar = "█" * bar_length + "░" * (10 - bar_length)
+                mean_text = await tr.text("history.trend.mean_short", value=fmt_quantity(mean_value, unit))
+                max_text = await tr.text("history.trend.max_short", value=fmt_quantity(peak_value, unit))
+                chart_lines.append(f"{fmt_iso_time(at_text)} {bar} {mean_text} {max_text}")
+            preview_lines.append("```text")
+            preview_lines.extend(chart_lines or ["—"])
+            preview_lines.append("```")
+
+        gaps = [gap for gap in answer.get("gaps") or [] if isinstance(gap, dict)]
+        if gaps:
+            unknown = await tr.text("generic.unknown")
+            gaps_title = await tr.text("history.trend.gaps_title")
+            preview_lines.extend(["", f"**{gaps_title}**"])
+            for gap in gaps:
+                preview_lines.append(
+                    await tr.text(
+                        "history.trend.gap_line",
+                        start=fmt_iso_time(gap.get("from")),
+                        end=fmt_iso_time(gap.get("to")),
+                        reason=gap.get("reason") or unknown,
+                    )
+                )
+
+        summary_subtitle = await tr.text(
+            "history.trend.subtitle",
+            start=f"{start:%Y-%m-%d %H:%M}",
+            end=f"{end:%Y-%m-%d %H:%M}",
+            bucket=bucket_text,
+        )
+        results: list[Result] = [
+            Result(
+                title=await tr.text("history.trend.title", metric=metric_label, label=label),
+                sub_title=summary_subtitle,
+                icon=icon(),
+                score=1000,
+                group=await tr.text("group.history_trend"),
+                group_score=100,
+                preview=markdown_preview("\n".join(preview_lines), hidden=False),
+                actions=[
+                    open_argus,
+                    self._change_query_action(
+                        "view_history_processes",
+                        await tr.text("action.view_history_processes"),
+                        f"argus history {range_token}",
+                    ),
+                ],
+            )
+        ]
+
+        limit = await self._limit(ctx)
+        bucket_slots = max(0, limit - 1)
+        group_trend = await tr.text("group.history_trend")
+        score = 999.0
+        for index, at_text in enumerate(at[:bucket_slots]):
+            parts: list[str] = []
+            tails: list[ResultTail] = []
+            for key in active_keys:
+                info = series.get(key) or {}
+                unit = str(info.get("unit") or (metrics.get(key) or {}).get("unit") or "")
+                means = info.get("mean") or []
+                peaks = info.get("max") or []
+                mean_value = means[index] if index < len(means) else None
+                peak_value = peaks[index] if index < len(peaks) else None
+                parts.append(
+                    await tr.text(
+                        "history.trend.bucket_value",
+                        label=key_labels[key] if len(active_keys) > 1 else "",
+                        mean=fmt_quantity(mean_value, unit),
+                        max=fmt_quantity(peak_value, unit),
+                    )
+                )
+                if len(tails) < 2:
+                    tails.append(tail(await tr.text("history.trend.tail_mean", value=fmt_quantity(mean_value, unit))))
+                if len(tails) < 2:
+                    tails.append(tail(await tr.text("history.trend.tail_max", value=fmt_quantity(peak_value, unit))))
+            results.append(
+                Result(
+                    title=f"{fmt_iso_time(at_text)}",
+                    sub_title=" · ".join(part for part in parts if part) or "—",
+                    icon=icon(),
+                    score=score,
+                    group=group_trend,
+                    group_score=90,
+                    tails=tails[:2],
+                    actions=[open_argus],
+                )
+            )
+            score -= 1
+
+        unknown = await tr.text("generic.unknown")
+        for gap in gaps:
+            results.append(
+                Result(
+                    title=await tr.text("history.trend.gap_title"),
+                    sub_title=await tr.text(
+                        "history.trend.gap_subtitle",
+                        start=fmt_iso_time(gap.get("from")),
+                        end=fmt_iso_time(gap.get("to")),
+                        reason=gap.get("reason") or unknown,
+                    ),
+                    icon=icon(),
+                    score=score,
+                    group=group_trend,
+                    group_score=80,
+                    tails=[tail(await tr.text("history.trend.gap_tail"), ResultTailTextCategory.WARNING)],
+                    actions=[open_argus],
+                )
+            )
+            score -= 1
+        return results
+
     async def _history_moment_results(
         self,
         ctx: Context,
@@ -1636,20 +2267,70 @@ class ArgusPlugin(Plugin):
             cache_ttl=30.0,
         )
         system = answer.get("system") or {}
-        system_text = " · ".join(f"{key} {value}" for key, value in system.items() if value is not None)
         open_argus = await self._open_argus_action(tr, executable)
+        summary_parts: list[str] = []
+        if _num(system.get("cpu")) is not None:
+            summary_parts.append(f"CPU {fmt_quantity(system.get('cpu'), 'percent')}")
+        if _num(system.get("memUsed")) is not None or _num(system.get("memTotal")) is not None:
+            summary_parts.append(
+                await tr.text(
+                    "history.moment.memory_summary",
+                    used=fmt_quantity(system.get("memUsed"), "bytes"),
+                    total=fmt_quantity(system.get("memTotal"), "bytes"),
+                )
+            )
+        if _num(system.get("gpu")) is not None:
+            summary_parts.append(f"GPU {fmt_quantity(system.get('gpu'), 'percent')}")
+        system_text = " · ".join(summary_parts) or await tr.text("history.moment.subtitle_default", count=answer.get("programCount") or 0)
+
+        preview_lines = [await tr.text("history.moment.preview.title", time=f"{moment:%Y-%m-%d %H:%M}")]
+        span_seconds = _num(answer.get("spanSeconds"))
+        if span_seconds is not None:
+            preview_lines.append(await tr.text("history.moment.preview.span", value=f"{span_seconds:.1f}"))
+        if any(_num(system.get(key)) is not None for key in ("cpu", "cpuTemp", "cpuPower")):
+            preview_lines.append(
+                await tr.text(
+                    "history.moment.preview.cpu",
+                    usage=fmt_quantity(system.get("cpu"), "percent"),
+                    temp=fmt_quantity(system.get("cpuTemp"), "celsius"),
+                    power=fmt_quantity(system.get("cpuPower"), "watts"),
+                )
+            )
+        if _num(system.get("memUsed")) is not None or _num(system.get("memTotal")) is not None:
+            preview_lines.append(
+                await tr.text(
+                    "history.moment.preview.memory",
+                    used=fmt_quantity(system.get("memUsed"), "bytes"),
+                    total=fmt_quantity(system.get("memTotal"), "bytes"),
+                )
+            )
+        if _num(system.get("gpu")) is not None:
+            preview_lines.append(await tr.text("history.moment.preview.gpu", usage=fmt_quantity(system.get("gpu"), "percent")))
+        if _num(system.get("diskRead")) is not None or _num(system.get("diskWrite")) is not None:
+            preview_lines.append(
+                await tr.text(
+                    "history.moment.preview.disk",
+                    read=fmt_quantity(system.get("diskRead"), "bytesPerSecond"),
+                    write=fmt_quantity(system.get("diskWrite"), "bytesPerSecond"),
+                )
+            )
+        if _num(system.get("netReceive")) is not None or _num(system.get("netSend")) is not None:
+            preview_lines.append(
+                await tr.text(
+                    "history.moment.preview.network",
+                    receive=fmt_quantity(system.get("netReceive"), "bytesPerSecond"),
+                    send=fmt_quantity(system.get("netSend"), "bytesPerSecond"),
+                )
+            )
         results = [
             Result(
                 title=await tr.text("history.moment.title", time=f"{moment:%Y-%m-%d %H:%M}"),
-                sub_title=system_text
-                or await tr.text(
-                    "history.moment.subtitle_default",
-                    count=answer.get("programCount") or 0,
-                ),
+                sub_title=system_text,
                 icon=icon(),
                 score=1000,
                 group=await tr.text("group.history_moment"),
                 group_score=100,
+                preview=markdown_preview("\n".join(preview_lines), hidden=True),
                 actions=[open_argus],
             )
         ]
@@ -1687,14 +2368,41 @@ class ArgusPlugin(Plugin):
                     ],
                 )
             )
+
+        most_processes = [row for row in answer.get("mostProcesses") or [] if isinstance(row, dict)]
+        if most_processes:
+            group_most = await tr.text("group.history_most_processes")
+            most_score = 800.0
+            for row in most_processes[:limit]:
+                most_name = str(row.get("name") or unknown_program)
+                count = row.get("processes")
+                count_text = count if count is not None else "—"
+                results.append(
+                    Result(
+                        title=most_name,
+                        sub_title=await tr.text("history.moment.most_processes_subtitle", count=count_text),
+                        icon=icon(),
+                        score=most_score,
+                        group=group_most,
+                        group_score=70,
+                        tails=[tail(await tr.text("history.moment.most_processes_tail", count=count_text))],
+                        actions=[
+                            self._change_query_action("search_same_name", search_same_name, f"argus {most_name}"),
+                            open_argus,
+                        ],
+                    )
+                )
+                most_score -= 1
         return results
 
     # -- services and startup items ------------------------------------------
 
-    async def _service_results(self, ctx: Context, tr: Translator, name_filter: str) -> list[Result]:
+    async def _service_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
         executable = await self._executable(ctx)
-        limit = min(50, (await self._limit(ctx)) * 2)
-        arguments: dict[str, Any] = {"state": "all", "limit": limit}
+        state_filter, name_filter = parse_service_argument(argument)
+        limit_setting = await self._limit(ctx)
+        limit = 300 if (state_filter != "all" or name_filter) else min(100, limit_setting * 2)
+        arguments: dict[str, Any] = {"state": state_filter, "limit": limit}
         if name_filter:
             arguments["nameContains"] = name_filter
         answer = await self._call(ctx, "list_services", arguments, cache_ttl=5.0)
@@ -1778,6 +2486,78 @@ class ArgusPlugin(Plugin):
                         )
                     ],
                     actions=actions,
+                )
+            )
+        return results
+
+    async def _group_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        sort_by, name_filter = parse_group_argument(argument)
+        limit = await self._limit(ctx)
+        arguments: dict[str, Any] = {"sortBy": sort_by, "limit": limit, "byName": True}
+        if name_filter:
+            arguments["nameContains"] = name_filter
+        answer = await self._call(ctx, "list_processes", arguments, cache_ttl=1.0)
+        programs = [row for row in answer.get("programs") or [] if isinstance(row, dict)]
+        open_argus = await self._open_argus_action(tr, executable)
+        if not programs:
+            title = await tr.text("group.no_match_title", name=name_filter) if name_filter else await tr.text("group.no_data_title")
+            return [
+                Result(
+                    title=title,
+                    sub_title=await tr.text("group.empty_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[open_argus],
+                )
+            ]
+        sort_token = HISTORY_SORT_QUERY_TOKENS.get(sort_by, "cpu")
+        group_title = await tr.text(
+            "group.grouped",
+            groups=answer.get("groups") or len(programs),
+            matched=answer.get("matched") if answer.get("matched") is not None else (answer.get("groups") or len(programs)),
+        )
+        search_same_name = await tr.text("action.search_same_name")
+        copy_program_name = await tr.text("action.copy_program_name")
+        unknown_program = await tr.text("generic.unknown_program")
+        disk_read = await tr.text("label.disk_read")
+        disk_write = await tr.text("label.disk_write")
+        results: list[Result] = []
+        for index, row in enumerate(programs):
+            name = str(row.get("name") or unknown_program)
+            count = row.get("processes")
+            count_text = f"{count}" if count is not None else "—"
+            preview_lines = [
+                await tr.text("group.preview_title", name=md_escape(name), count=count_text),
+                "",
+                await tr.text(
+                    "process.preview.stats",
+                    cpu=fmt_percent(row.get("cpuPercent")),
+                    memory=fmt_mib(row.get("memoryMiB")),
+                    gpu=fmt_percent(row.get("gpuPercent")),
+                    vram=fmt_mib(row.get("gpuMemoryMiB")),
+                ),
+                "- " + fmt_pair(row.get("diskReadKiBps"), row.get("diskWriteKiBps"), disk_read, disk_write),
+            ]
+            if row.get("networkKiBps") is not None:
+                preview_lines.append(await tr.text("process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
+            preview_lines.extend(["", await tr.text("group.preview_hint")])
+            query_text = f"argus {name}" if sort_by == "cpu" else f"argus {sort_token} {name}"
+            results.append(
+                Result(
+                    title=name,
+                    sub_title=await tr.text("group.item_subtitle", count=count_text),
+                    icon=icon(),
+                    score=1000 - index,
+                    group=group_title,
+                    group_score=100,
+                    tails=await self._process_tails(tr, row, sort_by),
+                    preview=markdown_preview("\n".join(preview_lines), hidden=True),
+                    actions=[
+                        open_argus,
+                        self._change_query_action("search_same_name", search_same_name, query_text),
+                        self._copy_action("copy_program_name", copy_program_name, name),
+                    ],
                 )
             )
         return results
