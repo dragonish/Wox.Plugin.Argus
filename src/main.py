@@ -1,56 +1,1858 @@
+"""Wox plugin that queries a running Argus task manager through its MCP bridge.
+
+Argus exposes a read-only MCP server when "Allow AI client access" is enabled
+in its settings. External programs start ``argus.exe --mcp`` and exchange
+newline-delimited JSON-RPC over stdio; the bridge forwards each request to
+the running Argus instance over a per-user named pipe. This plugin is such a
+client. It never reads Argus data files and never writes to Argus.
+
+The only write operation in this plugin is ending a process, which is done
+directly through the Windows API after an explicit confirmation, because the
+Argus MCP interface is read-only by design.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
 from wox_plugin import (
     ActionContext,
+    ChangeQueryParam,
     Context,
+    CopyParams,
+    CopyType,
+    FormActionContext,
     LogLevel,
     Plugin,
     PluginInitParams,
     PublicAPI,
     Query,
+    QueryLayout,
+    QueryResponse,
+    QueryType,
     Result,
     ResultAction,
+    ResultActionType,
+    ResultTail,
+    ResultTailTextCategory,
+    ResultTailType,
+    ShowToastMsgOption,
     WoxImage,
     WoxImageType,
+    WoxPreview,
+    WoxPreviewType,
+    create_checkbox_setting,
 )
 
+PLUGIN_ICON = "images/app.svg"
+REQUEST_TIMEOUT_SECONDS = 4.0
+DETAIL_FETCH_LIMIT = 8
+LIST_PREVIEW_WIDTH_RATIO = 0.45
+DETAIL_PREVIEW_WIDTH_RATIO = 0.4
 
-class MyPlugin(Plugin):
+SORT_COMMANDS = {
+    "cpu": "cpu",
+    "mem": "memory",
+    "memory": "memory",
+    "gpu": "gpu",
+    "disk": "disk",
+    "net": "network",
+    "network": "network",
+}
+RESOURCE_KEYS = {
+    "cpu": "resource.cpu",
+    "memory": "resource.memory",
+    "gpu": "resource.gpu",
+    "disk": "resource.disk",
+    "network": "resource.network",
+}
+
+ERROR_MESSAGE_KEYS = {
+    "connection_lost": "error.connection_lost",
+    "invalid_response": "error.invalid_response",
+    "launch_failed": "error.launch_failed",
+    "bridge_not_started": "error.bridge_not_started",
+    "timeout": "error.timeout",
+    "bridge_exited": "error.bridge_exited",
+    "configured_path_missing": "error.configured_path_missing",
+    "executable_missing": "error.executable_missing_message",
+}
+
+
+class ArgusError(Exception):
+    """An error with a stable code; the plugin localizes it for display."""
+
+    def __init__(self, code: str, *, raw_message: str = "", **params: Any) -> None:
+        self.code = code
+        self.raw_message = raw_message
+        self.params = params
+        super().__init__(raw_message or code)
+
+
+class Translator:
+    """Per-query translation cache with simple {name} placeholder formatting."""
+
+    def __init__(self, api: PublicAPI, ctx: Context) -> None:
+        self._api = api
+        self._ctx = ctx
+        self._cache: dict[str, str] = {}
+
+    async def text(self, key: str, **params: Any) -> str:
+        template = self._cache.get(key)
+        if template is None:
+            try:
+                template = await self._api.get_translation(self._ctx, key)
+            except Exception:  # noqa: BLE001 - a broken translation must not break queries
+                template = ""
+            if not template:
+                template = key
+            self._cache[key] = template
+        if not params:
+            return template
+        try:
+            return template.format(**params)
+        except (KeyError, IndexError, ValueError):
+            return template
+
+
+# ---------------------------------------------------------------------------
+# Locating argus.exe
+# ---------------------------------------------------------------------------
+
+
+def _candidate_paths() -> list[Path]:
+    candidates: list[Path] = []
+    env_path = os.environ.get("ARGUS_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(os.path.expandvars(env_path)))
+
+    which = shutil.which("argus") or shutil.which("argus.exe")
+    if which:
+        candidates.append(Path(which))
+
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(variable, "").strip()
+        if not base:
+            continue
+        candidates.append(Path(base) / "Argus" / "argus.exe")
+        candidates.append(Path(base) / "Programs" / "Argus" / "argus.exe")
+
+    scoop_roots = [Path.home() / "scoop"]
+    scoop_env = os.environ.get("SCOOP", "").strip()
+    if scoop_env:
+        scoop_roots.insert(0, Path(os.path.expandvars(scoop_env)))
+    for scoop_root in scoop_roots:
+        candidates.append(scoop_root / "apps" / "argus" / "current" / "argus.exe")
+        candidates.append(scoop_root / "shims" / "argus.exe")
+    return candidates
+
+
+def find_argus_executable(configured: str = "") -> str | None:
+    """Resolve argus.exe from the setting first, then common locations."""
+    configured = configured.strip().strip('"')
+    if configured:
+        path = Path(os.path.expandvars(configured))
+        if path.is_dir():
+            path = path / "argus.exe"
+        return str(path) if path.is_file() else None
+
+    seen: set[str] = set()
+    for candidate in _candidate_paths():
+        key = str(candidate).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# MCP client over the argus.exe --mcp stdio bridge
+# ---------------------------------------------------------------------------
+
+
+class ArgusMcpClient:
+    """One persistent bridge process, requests serialized with a lock.
+
+    Argus answers one query at a time, so serializing here also avoids the
+    "busy answering another request" error from our own plugin.
+    """
+
+    def __init__(self, executable: str | list[str]) -> None:
+        # A list is a command prefix, e.g. [sys.executable, "fake-bridge.py"]
+        # in tests; production passes the argus.exe path as a string.
+        self.command = [executable] if isinstance(executable, str) else list(executable)
+        self.executable = self.command[0]
+        self._process: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+        self._next_id = 0
+
+    async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        async with self._lock:
+            try:
+                return await self._call_locked(tool, arguments)
+            except ArgusError:
+                raise
+            except Exception as exc:  # transport failure: drop the bridge
+                await self.close()
+                raise ArgusError("connection_lost", error=str(exc)) from exc
+
+    async def _call_locked(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        await self._ensure_started()
+        reply = await self._request(
+            "tools/call",
+            {"name": tool, "arguments": arguments},
+        )
+        result = reply.get("result") or {}
+        content = result.get("content") or []
+        text = ""
+        if content and isinstance(content[0], dict):
+            text = str(content[0].get("text") or "")
+        if result.get("isError"):
+            raise ArgusError("query_rejected", raw_message=text)
+        try:
+            answer = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise ArgusError("invalid_response") from exc
+        if not isinstance(answer, dict):
+            raise ArgusError("invalid_response")
+        return answer
+
+    async def _ensure_started(self) -> None:
+        if self._process is not None and self._process.returncode is None:
+            return
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._process = await asyncio.create_subprocess_exec(
+                *self.command,
+                "--mcp",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=4 * 1024 * 1024,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            raise ArgusError("launch_failed", error=str(exc)) from exc
+        await self._request(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "wox-plugin-argus", "version": "0.1.0"},
+            },
+        )
+        await self._notify("notifications/initialized")
+
+    async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        process = self._process
+        if process is None or process.stdin is None or process.stdout is None:
+            raise ArgusError("bridge_not_started")
+        self._next_id += 1
+        request_id = self._next_id
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        process.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        await process.stdin.drain()
+        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                await self.close()
+                raise ArgusError("timeout")
+            try:
+                line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                await self.close()
+                raise ArgusError("timeout") from None
+            if not line:
+                await self.close()
+                raise ArgusError("bridge_exited")
+            try:
+                reply = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(reply, dict) or reply.get("id") != request_id:
+                continue  # notification or unrelated message
+            if reply.get("error"):
+                message = str((reply["error"] or {}).get("message") or "")
+                raise ArgusError("rpc_error", raw_message=message)
+            return reply
+
+    async def _notify(self, method: str) -> None:
+        process = self._process
+        if process is None or process.stdin is None:
+            return
+        payload = {"jsonrpc": "2.0", "method": method}
+        process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+        await process.stdin.drain()
+
+    async def close(self) -> None:
+        process, self._process = self._process, None
+        if process is None or process.returncode is not None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+        except (OSError, ProcessLookupError):
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt_percent(value: Any) -> str:
+    number = _num(value)
+    return "—" if number is None else f"{number:.1f}%"
+
+
+def fmt_mib(value: Any) -> str:
+    number = _num(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 1024:
+        return f"{number / 1024:.1f} GiB"
+    return f"{number:.0f} MiB"
+
+
+def fmt_mib_compact(value: Any) -> str:
+    """Short MiB/GiB label for narrow result tails; tooltips keep the full form."""
+    number = _num(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 1024:
+        return f"{number / 1024:.1f}G"
+    return f"{number:.0f}M"
+
+
+def fmt_kibps(value: Any) -> str:
+    number = _num(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 1024:
+        return f"{number / 1024:.1f} MiB/s"
+    return f"{number:.0f} KiB/s"
+
+
+def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
+    return f"{down_label} {fmt_kibps(down)} · {up_label} {fmt_kibps(up)}"
+
+
+def expand_path(path: str) -> str:
+    """Expand %VAR% placeholders Argus leaves in paths; keep <user> as is."""
+    return os.path.expandvars(path)
+
+
+def path_is_openable(path: str) -> bool:
+    return bool(path) and "<" not in path and ">" not in path
+
+
+def md_escape(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def icon(relative: str = PLUGIN_ICON) -> WoxImage:
+    return WoxImage(image_type=WoxImageType.RELATIVE, image_data=relative)
+
+
+def tail(
+    text: str,
+    category: ResultTailTextCategory = ResultTailTextCategory.DEFAULT,
+    *,
+    tooltip: str = "",
+) -> ResultTail:
+    return ResultTail(type=ResultTailType.TEXT, text=text, text_category=category, tooltip=tooltip)
+
+
+def markdown_preview(text: str, *, hidden: bool = False) -> WoxPreview:
+    return WoxPreview(preview_type=WoxPreviewType.MARKDOWN, preview_data=text, default_hidden=hidden)
+
+
+# ---------------------------------------------------------------------------
+# Windows helpers (plugin-side, not through Argus)
+# ---------------------------------------------------------------------------
+
+
+def service_image_path(service_name: str) -> str:
+    """Argus does not return service program paths; read ImagePath ourselves."""
+    if sys.platform != "win32" or not service_name:
+        return ""
+    try:
+        import winreg
+
+        key_path = rf"SYSTEM\CurrentControlSet\Services\{service_name}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+            value, _ = winreg.QueryValueEx(key, "ImagePath")
+    except OSError:
+        return ""
+    text = os.path.expandvars(str(value)).strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        return text[1:end] if end > 0 else text.strip('"')
+    # Unquoted paths may carry arguments; cut at the first .exe boundary.
+    match = re.search(r"\.exe\b", text, flags=re.IGNORECASE)
+    return text[: match.end()] if match else text
+
+
+def terminate_process(pid: int) -> tuple[bool, str]:
+    """Terminate a process and return (ok, translation_key)."""
+    if sys.platform != "win32":
+        return False, "terminate.windows_only"
+    import ctypes
+    from ctypes import wintypes
+
+    process_terminate = 0x0001
+    process_query_limited = 0x1000
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    handle = kernel32.OpenProcess(process_terminate | process_query_limited, False, pid)
+    if not handle:
+        return False, "terminate.open_failed"
+    try:
+        if not kernel32.TerminateProcess(handle, 1):
+            return False, "terminate.failed"
+        kernel32.WaitForSingleObject(handle, 3000)
+        exit_code = wintypes.DWORD()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value == 259:
+            return False, "terminate.still_running"
+        return True, "terminate.success"
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def open_in_explorer(path: str) -> None:
+    expanded = expand_path(path)
+    if os.path.isdir(expanded):
+        os.startfile(expanded)  # type: ignore[attr-defined]  # Windows only
+    else:
+        subprocess.Popen(["explorer.exe", f"/select,{expanded}"])
+
+
+# ---------------------------------------------------------------------------
+# Query parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_query(command: str, search: str) -> tuple[str, str]:
+    """Return (mode, argument). Modes: overview, sort:<key>, search, pid,
+    history, services, startup, help."""
+    command = (command or "").strip().lower()
+    search = (search or "").strip()
+    if command:
+        if command in SORT_COMMANDS:
+            return f"sort:{SORT_COMMANDS[command]}", search
+        if command in ("history", "services", "service", "startup", "pid", "help"):
+            mode = "services" if command == "service" else command
+            return mode, search
+        return "search", f"{command} {search}".strip()
+
+    if not search:
+        return "overview", ""
+    head, _, rest = search.partition(" ")
+    head = head.lower()
+    rest = rest.strip()
+    if head in SORT_COMMANDS:
+        return f"sort:{SORT_COMMANDS[head]}", rest
+    if head in ("history", "services", "service", "startup", "pid", "help"):
+        mode = "services" if head == "service" else head
+        return mode, rest
+    return "search", search
+
+
+def history_range(argument: str, now: datetime | None = None) -> tuple[datetime, datetime, str] | None:
+    """Parse a history argument into (from, to, label); label is a translation key or date."""
+    now = now or datetime.now().astimezone()
+    text = argument.strip().lower()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if text in ("", "yesterday", "昨天"):
+        return today - timedelta(days=1), today, "history.range.yesterday"
+    if text in ("today", "今天"):
+        return today, now, "history.range.today"
+    if text in ("7d", "week", "一周", "7天"):
+        return now - timedelta(days=7), now, "history.range.7d"
+    if text in ("30d", "month", "一个月", "30天"):
+        return now - timedelta(days=30), now, "history.range.30d"
+    if text in ("1h", "hour", "一小时"):
+        return now - timedelta(hours=1), now, "history.range.1h"
+    if text in ("24h", "一天"):
+        return now - timedelta(hours=24), now, "history.range.24h"
+    date_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})", text)
+    if date_match:
+        try:
+            day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=now.tzinfo)
+        except ValueError:
+            return None
+        return day, day + timedelta(days=1), text
+    return None
+
+
+def history_moment(argument: str, now: datetime | None = None) -> datetime | None:
+    now = now or datetime.now().astimezone()
+    text = argument.strip()
+    for pattern in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=now.tzinfo)
+        except ValueError:
+            pass
+    time_match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if time_match:
+        hour, minute = int(time_match.group(1)), int(time_match.group(2))
+        if hour > 23 or minute > 59:
+            return None
+        return now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Plugin
+# ---------------------------------------------------------------------------
+
+ActionCallback = Callable[[Context, ActionContext], Awaitable[None]]
+
+
+class ArgusPlugin(Plugin):
     api: PublicAPI
 
-    async def init(self, ctx: Context, init_params: PluginInitParams) -> None:
-        self.api = init_params.api
+    def __init__(self) -> None:
+        self._client: ArgusMcpClient | None = None
+        self._client_path: str = ""
+        self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        # Injectable for tests: replaces the MCP round trip.
+        self.call_override: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
+        self.executable_override: str | None = None
 
-    async def action(self, ctx: Context, actionContext: ActionContext):
-        await self.api.log(ctx, LogLevel.INFO, actionContext.context_data.get("search_term", ""))
-        await self.api.notify(ctx, "Action executed!")
+    async def init(self, ctx: Context, params: PluginInitParams) -> None:
+        self.api = params.api
+        await self.api.on_setting_changed(ctx, self._on_setting_changed)
 
-    async def query(self, ctx: Context, query: Query) -> list[Result]:
-        results: list[Result] = []
-        search_term = query.search.lower() if query.search else ""
+    async def _on_setting_changed(self, ctx: Context, key: str, value: str) -> None:
+        if key == "argus_path":
+            self._cache.clear()
+            if self._client is not None:
+                await self._client.close()
+                self._client = None
+                self._client_path = ""
 
-        results.append(
-            Result(
-                title=f"you typed {search_term}",
-                sub_title="this is subsitle",
-                icon=WoxImage(
-                    image_type=WoxImageType.RELATIVE,
-                    image_data="images/app.svg",
-                ),
-                actions=[
-                    ResultAction(
-                        name="My Action",
-                        icon=WoxImage(
-                            image_type=WoxImageType.RELATIVE,
-                            image_data="images/app.svg",
-                        ),
-                        prevent_hide_after_action=True,
-                        context_data={"search_term": search_term},
-                        action=self.action,
+    # -- settings and MCP access -------------------------------------------
+
+    async def _setting(self, ctx: Context, key: str, default: str = "") -> str:
+        try:
+            value = await self.api.get_setting(ctx, key)
+        except Exception:  # noqa: BLE001 - a broken setting must not break queries
+            return default
+        value = (value or "").strip()
+        return value if value else default
+
+    async def _executable(self, ctx: Context) -> str:
+        if self.executable_override:
+            return self.executable_override
+        configured = await self._setting(ctx, "argus_path")
+        executable = find_argus_executable(configured)
+        if executable is None:
+            if configured:
+                raise ArgusError("configured_path_missing", path=configured)
+            raise ArgusError("executable_missing")
+        return executable
+
+    async def _limit(self, ctx: Context) -> int:
+        raw = await self._setting(ctx, "result_limit", "15")
+        try:
+            return max(1, min(50, int(raw)))
+        except ValueError:
+            return 15
+
+    async def _confirm_end(self, ctx: Context) -> bool:
+        return (await self._setting(ctx, "confirm_end_process", "true")).lower() != "false"
+
+    async def _call(
+        self,
+        ctx: Context,
+        tool: str,
+        arguments: dict[str, Any],
+        cache_ttl: float = 0.0,
+    ) -> dict[str, Any]:
+        cache_key = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=False)
+        if cache_ttl > 0:
+            cached = self._cache.get(cache_key)
+            if cached and time.monotonic() - cached[0] < cache_ttl:
+                return cached[1]
+        if self.call_override is not None:
+            answer = await self.call_override(tool, arguments)
+        else:
+            executable = await self._executable(ctx)
+            if self._client is None or self._client_path != executable:
+                if self._client is not None:
+                    await self._client.close()
+                self._client = ArgusMcpClient(executable)
+                self._client_path = executable
+            answer = await self._client.call(tool, arguments)
+        if cache_ttl > 0:
+            self._cache[cache_key] = (time.monotonic(), answer)
+        return answer
+
+    def _evict(self, tool: str, arguments: dict[str, Any]) -> None:
+        cache_key = json.dumps([tool, arguments], sort_keys=True, ensure_ascii=False)
+        self._cache.pop(cache_key, None)
+
+    # -- shared actions ------------------------------------------------------
+
+    async def _open_argus_action(self, tr: Translator, executable: str) -> ResultAction:
+        async def run(ctx: Context, action_ctx: ActionContext) -> None:
+            try:
+                await asyncio.to_thread(subprocess.Popen, [executable], close_fds=True)
+            except OSError as exc:
+                message = await Translator(self.api, ctx).text("toast.open_argus_failed", error=str(exc))
+                await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
+
+        return ResultAction(
+            id="open_argus",
+            name=await tr.text("action.open_argus"),
+            icon=icon("images/open.svg"),
+            is_default=True,
+            action=run,
+        )
+
+    def _copy_action(self, action_id: str, name: str, text: str) -> ResultAction:
+        async def run(ctx: Context, action_ctx: ActionContext) -> None:
+            await self.api.copy(ctx, CopyParams(type=CopyType.TEXT, text=text))
+
+        return ResultAction(id=action_id, name=name, icon=icon("images/copy.svg"), action=run)
+
+    async def _open_folder_action(self, tr: Translator, path: str) -> ResultAction:
+        async def run(ctx: Context, action_ctx: ActionContext) -> None:
+            try:
+                await asyncio.to_thread(open_in_explorer, path)
+            except OSError as exc:
+                message = await Translator(self.api, ctx).text("toast.open_folder_failed", error=str(exc))
+                await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
+
+        return ResultAction(
+            id="open_folder",
+            name=await tr.text("action.open_containing_folder"),
+            icon=icon("images/open-containing-folder.svg"),
+            action=run,
+        )
+
+    def _change_query_action(
+        self,
+        action_id: str,
+        name: str,
+        query_text: str,
+        action_icon: str = "images/search.svg",
+    ) -> ResultAction:
+        async def run(ctx: Context, action_ctx: ActionContext) -> None:
+            await self.api.change_query(
+                ctx,
+                ChangeQueryParam(query_type=QueryType.INPUT, query_text=query_text),
+            )
+
+        return ResultAction(
+            id=action_id,
+            name=name,
+            icon=icon(action_icon),
+            prevent_hide_after_action=True,
+            action=run,
+        )
+
+    async def _end_process_action(
+        self,
+        tr: Translator,
+        name: str,
+        pid: int,
+        started_at: str,
+        confirm: bool,
+    ) -> ResultAction:
+        context_data = {"pid": str(pid), "name": name, "started_at": started_at}
+
+        async def finish(ctx: Context) -> None:
+            t = Translator(self.api, ctx)
+            # Re-check identity so a reused PID is never killed by mistake.
+            self._evict("get_process", {"pid": pid})
+            try:
+                detail = await self._call(ctx, "get_process", {"pid": pid})
+            except ArgusError as exc:
+                message = await t.text("toast.end_process_not_ended", error=await self._error_message(t, exc))
+                await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
+                return
+            if str(detail.get("name") or "") != name or (started_at and str(detail.get("startedAt") or "") != started_at):
+                await self.api.show_toast_msg(
+                    ctx,
+                    ShowToastMsgOption(message=await t.text("toast.end_process_changed")),
+                )
+                return
+            ok, message_key = await asyncio.to_thread(terminate_process, pid)
+            outcome = await t.text(message_key)
+            result_message = await t.text("toast.end_process_result", name=name, pid=pid, message=outcome)
+            await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=result_message))
+            if ok:
+                self._cache.clear()
+                from wox_plugin import RefreshQueryParam
+
+                await self.api.refresh_query(ctx, RefreshQueryParam(preserve_selected_index=True))
+
+        if confirm:
+
+            async def submit(ctx: Context, form_ctx: FormActionContext) -> None:
+                if str(form_ctx.values.get("confirm") or "").lower() != "true":
+                    message = await Translator(self.api, ctx).text("toast.end_process_confirmation_missing")
+                    await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
+                    return
+                await finish(ctx)
+
+            return ResultAction(
+                id="end_process",
+                name=await tr.text("action.end_process_ellipsis"),
+                icon=icon("images/delete.svg"),
+                type=ResultActionType.FORM,
+                form=[
+                    create_checkbox_setting(
+                        "confirm",
+                        await tr.text("form.end_process.checkbox_label", name=name, pid=pid),
+                        "false",
+                        await tr.text("form.end_process.tooltip"),
                     )
+                ],
+                on_submit=submit,
+                prevent_hide_after_action=True,
+                context_data=context_data,
+            )
+
+        async def run(ctx: Context, action_ctx: ActionContext) -> None:
+            await finish(ctx)
+
+        return ResultAction(
+            id="end_process",
+            name=await tr.text("action.end_process"),
+            icon=icon("images/delete.svg"),
+            prevent_hide_after_action=True,
+            context_data=context_data,
+            action=run,
+        )
+
+    # -- query entry ---------------------------------------------------------
+
+    async def query(self, ctx: Context, query: Query) -> QueryResponse:
+        tr = Translator(self.api, ctx)
+        mode, argument = parse_query(query.command, query.search)
+        try:
+            if mode == "help":
+                results = await self._help_results(tr)
+            elif mode == "overview":
+                results = await self._overview_results(ctx, tr)
+            elif mode.startswith("sort:"):
+                results = await self._process_results(ctx, tr, mode.split(":", 1)[1], argument)
+            elif mode == "search":
+                results = await self._process_results(ctx, tr, "cpu", argument, search=True)
+            elif mode == "pid":
+                results = await self._pid_results(ctx, tr, argument)
+            elif mode == "history":
+                results = await self._history_results(ctx, tr, argument)
+            elif mode == "services":
+                results = await self._service_results(ctx, tr, argument)
+            elif mode == "startup":
+                results = await self._startup_results(ctx, tr, argument)
+            else:
+                results = await self._help_results(tr)
+        except ArgusError as exc:
+            results = await self._error_results(ctx, tr, exc)
+        except Exception as exc:  # noqa: BLE001 - never leave the user with an empty list
+            await self.api.log(ctx, LogLevel.ERROR, f"argus plugin query failed: {exc!r}")
+            results = await self._error_results(ctx, tr, ArgusError("internal_error", error=str(exc)))
+        ratio = DETAIL_PREVIEW_WIDTH_RATIO if mode == "pid" else LIST_PREVIEW_WIDTH_RATIO
+        return QueryResponse(
+            results=results,
+            layout=QueryLayout(result_preview_width_ratio=ratio),
+        )
+
+    async def _error_message(self, tr: Translator, err: ArgusError) -> str:
+        if err.code == "query_rejected":
+            return err.raw_message or await tr.text("error.query_rejected")
+        if err.code == "rpc_error":
+            message = err.raw_message or await tr.text("error.unknown_error")
+            return await tr.text("error.rpc_error", message=message)
+        if err.code == "internal_error":
+            return await tr.text("error.internal", error=str(err.params.get("error", "")))
+        key = ERROR_MESSAGE_KEYS.get(err.code)
+        if key:
+            if err.code == "configured_path_missing":
+                return await tr.text(key, path=str(err.params.get("path", "")))
+            return await tr.text(key, **err.params)
+        return err.raw_message or str(err)
+
+    async def _error_results(self, ctx: Context, tr: Translator, err: ArgusError) -> list[Result]:
+        lowered = (err.raw_message or "").lower()
+        if "not running" in lowered:
+            title = await tr.text("error.title.argus_not_running")
+            subtitle = await tr.text("error.subtitle.argus_not_running")
+        elif "ai access is turned off" in lowered:
+            title = await tr.text("error.title.ai_access_off")
+            subtitle = await tr.text("error.subtitle.ai_access_off")
+        elif "busy" in lowered:
+            title = await tr.text("error.title.argus_busy")
+            subtitle = await tr.text("error.subtitle.argus_busy")
+        elif err.code in ("executable_missing", "configured_path_missing"):
+            title = await tr.text("error.title.executable_missing")
+            subtitle = await tr.text("error.subtitle.executable_missing")
+        else:
+            title = await tr.text("error.title.query_failed")
+            subtitle = await self._error_message(tr, err)
+        message = await self._error_message(tr, err)
+        preview = await tr.text(
+            "error.preview_raw",
+            title=md_escape(title),
+            subtitle=md_escape(subtitle),
+            message=md_escape(message),
+        )
+        actions: list[ResultAction] = []
+        try:
+            executable = await self._executable(ctx)
+            actions.append(await self._open_argus_action(tr, executable))
+        except ArgusError:
+            pass
+        actions.append(self._change_query_action("view_help", await tr.text("action.view_help"), "argus help"))
+        return [
+            Result(
+                title=title,
+                sub_title=subtitle,
+                icon=icon(),
+                score=1000,
+                preview=markdown_preview(preview),
+                actions=actions,
+            )
+        ]
+
+    async def _help_results(self, tr: Translator) -> list[Result]:
+        rows = [
+            ("argus", "help.overview"),
+            ("argus chrome", "help.search"),
+            ("argus cpu / mem / gpu / disk / net", "help.sort"),
+            ("argus pid 1234", "help.pid"),
+            ("argus history", "help.history"),
+            ("argus services", "help.services"),
+            ("argus startup", "help.startup"),
+        ]
+        try_it = await tr.text("action.try_it")
+        results: list[Result] = []
+        for index, (command, description_key) in enumerate(rows):
+            example = command.split(" / ")[0]
+            results.append(
+                Result(
+                    title=command,
+                    sub_title=await tr.text(description_key),
+                    icon=icon(),
+                    score=1000 - index,
+                    actions=[
+                        self._change_query_action(
+                            "try_it",
+                            try_it,
+                            example if example != "argus pid 1234" else "argus cpu",
+                        )
+                    ],
+                )
+            )
+        return results
+
+    # -- overview ------------------------------------------------------------
+
+    async def _overview_results(self, ctx: Context, tr: Translator) -> list[Result]:
+        executable = await self._executable(ctx)
+        overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
+        top = await self._call(
+            ctx,
+            "list_processes",
+            {"sortBy": "cpu", "limit": 5},
+            cache_ttl=1.0,
+        )
+        confirm = await self._confirm_end(ctx)
+        results: list[Result] = []
+        score = 1000.0
+        open_argus = await self._open_argus_action(tr, executable)
+        group_overview = await tr.text("group.system_overview")
+        read_label = await tr.text("label.read")
+        write_label = await tr.text("label.write")
+        receive_label = await tr.text("label.receive")
+        send_label = await tr.text("label.send")
+        semicolon = await tr.text("list.separator_semicolon")
+        no_data = await tr.text("generic.no_data")
+        disk_label = await tr.text("generic.disk")
+        adapter_label = await tr.text("generic.network_adapter")
+
+        async def sort_action(action_id: str, resource_key: str, query_text: str) -> ResultAction:
+            name = await tr.text("action.sort_processes", resource=await tr.text(resource_key))
+            return self._change_query_action(action_id, name, query_text)
+
+        def add(result: Result) -> None:
+            nonlocal score
+            result.score = score
+            score -= 1
+            results.append(result)
+
+        cpu = overview.get("cpu") or {}
+        cpu_name = str(cpu.get("name") or "CPU")
+        cpu_subtitle = await tr.text(
+            "overview.cpu.subtitle",
+            cores=cpu.get("cores") or "—",
+            logical=cpu.get("logicalProcessors") or "—",
+        )
+        if cpu.get("clockMHz"):
+            cpu_subtitle += f" · {cpu.get('clockMHz')} MHz"
+        if cpu.get("packageCelsius") is not None:
+            cpu_subtitle += f" · {fmt_percent(cpu.get('packageCelsius')).replace('%', '°C')}"
+        add(
+            Result(
+                title=f"CPU {fmt_percent(cpu.get('usagePercent'))}",
+                sub_title=cpu_subtitle,
+                icon=icon(),
+                group=group_overview,
+                group_score=100,
+                preview=markdown_preview(
+                    await tr.text(
+                        "overview.cpu.preview",
+                        name=md_escape(cpu_name),
+                        usage=fmt_percent(cpu.get("usagePercent")),
+                        kernel=fmt_percent(cpu.get("kernelPercent")),
+                        busiest=fmt_percent(cpu.get("busiestLogicalProcessorPercent")),
+                        clock=cpu.get("clockMHz") or "—",
+                        temperature=cpu.get("packageCelsius") if cpu.get("packageCelsius") is not None else "—",
+                        watts=cpu.get("packageWatts") if cpu.get("packageWatts") is not None else "—",
+                    ),
+                    hidden=True,
+                ),
+                actions=[open_argus, await sort_action("sort_cpu", "resource.cpu", "argus cpu")],
+            )
+        )
+
+        memory = overview.get("memory") or {}
+        memory_tails: list[ResultTail] = []
+        cached_mib = memory.get("cachedMiB")
+        if _num(cached_mib) is not None:
+            memory_tails.append(
+                tail(
+                    await tr.text("overview.memory.tail_cache", value=fmt_mib_compact(cached_mib)),
+                    tooltip=await tr.text("overview.memory.tail_cache", value=fmt_mib(cached_mib)),
+                )
+            )
+        add(
+            Result(
+                title=await tr.text("overview.memory.title", percent=fmt_percent(memory.get("usedPercent"))),
+                sub_title=await tr.text(
+                    "overview.memory.subtitle",
+                    used=fmt_mib(memory.get("usedMiB")),
+                    total=fmt_mib(memory.get("totalMiB")),
+                    available=fmt_mib(memory.get("availableMiB")),
+                    committed=fmt_mib(memory.get("committedMiB")),
+                    commit_limit=fmt_mib(memory.get("commitLimitMiB")),
+                ),
+                icon=icon(),
+                group=group_overview,
+                group_score=100,
+                tails=memory_tails,
+                actions=[open_argus, await sort_action("sort_memory", "resource.memory", "argus mem")],
+            )
+        )
+
+        for gpu in overview.get("gpus") or []:
+            gpu_subtitle = await tr.text(
+                "overview.gpu.subtitle",
+                used=fmt_mib(gpu.get("dedicatedUsedMiB")),
+                total=fmt_mib(gpu.get("dedicatedTotalMiB")),
+                shared=fmt_mib(gpu.get("sharedUsedMiB")),
+            )
+            if gpu.get("celsius") is not None:
+                gpu_subtitle += f" · {gpu.get('celsius')}°C"
+            if gpu.get("watts") is not None:
+                gpu_subtitle += f" · {gpu.get('watts')} W"
+            add(
+                Result(
+                    title=f"{gpu.get('name') or 'GPU'} {fmt_percent(gpu.get('usagePercent'))}",
+                    sub_title=gpu_subtitle,
+                    icon=icon(),
+                    group=group_overview,
+                    group_score=100,
+                    actions=[open_argus, await sort_action("sort_gpu", "resource.gpu", "argus gpu")],
+                )
+            )
+
+        disks = overview.get("disks") or []
+        disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
+        disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
+        no_volumes = await tr.text("generic.no_volumes")
+        disk_lines_list: list[str] = []
+        disk_subtitle_items: list[str] = []
+        for d in disks:
+            model = str(d.get("model") or disk_label)
+            volumes = ", ".join(str(volume) for volume in d.get("volumes") or []) or no_volumes
+            disk_lines_list.append(
+                await tr.text(
+                    "overview.disk.line",
+                    model=md_escape(model),
+                    volumes=volumes,
+                    active=fmt_percent(d.get("activePercent")),
+                    traffic=fmt_pair(d.get("readKiBps"), d.get("writeKiBps"), read_label, write_label),
+                )
+            )
+            disk_subtitle_items.append(
+                await tr.text(
+                    "overview.disk.subtitle_item",
+                    model=model,
+                    active=fmt_percent(d.get("activePercent")),
+                )
+            )
+        disk_lines = "\n".join(disk_lines_list)
+        add(
+            Result(
+                title=await tr.text(
+                    "overview.disk.title",
+                    traffic=fmt_pair(disk_read, disk_write, read_label, write_label),
+                ),
+                sub_title=semicolon.join(disk_subtitle_items) or await tr.text("overview.disk.no_data"),
+                icon=icon(),
+                group=group_overview,
+                group_score=100,
+                preview=markdown_preview(await tr.text("overview.disk.preview", lines=disk_lines or no_data), hidden=True),
+                actions=[open_argus, await sort_action("sort_disk", "resource.disk", "argus disk")],
+            )
+        )
+
+        adapters = overview.get("networkAdapters") or []
+        net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
+        net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
+        net_lines_list: list[str] = []
+        adapter_names: list[str] = []
+        for n in adapters:
+            adapter_name = str(n.get("description") or n.get("name") or adapter_label)
+            net_lines_list.append(
+                await tr.text(
+                    "overview.network.line",
+                    name=md_escape(adapter_name),
+                    traffic=fmt_pair(n.get("receiveKiBps"), n.get("sendKiBps"), receive_label, send_label),
+                )
+            )
+            adapter_names.append(adapter_name)
+        net_lines = "\n".join(net_lines_list)
+        add(
+            Result(
+                title=await tr.text(
+                    "overview.network.title",
+                    traffic=fmt_pair(net_rx, net_tx, receive_label, send_label),
+                ),
+                sub_title=semicolon.join(adapter_names) or await tr.text("overview.network.no_adapters"),
+                icon=icon(),
+                group=group_overview,
+                group_score=100,
+                preview=markdown_preview(await tr.text("overview.network.preview", lines=net_lines or no_data), hidden=True),
+                actions=[open_argus, await sort_action("sort_network", "resource.network", "argus net")],
+            )
+        )
+
+        processes_info = overview.get("processes") or {}
+        history = overview.get("history") or {}
+        recording = await tr.text("overview.processes.history_on" if history.get("recording") else "overview.processes.history_off")
+        add(
+            Result(
+                title=await tr.text("overview.processes.title", count=processes_info.get("count") or "—"),
+                sub_title=await tr.text(
+                    "overview.processes.subtitle",
+                    threads=processes_info.get("threads") or "—",
+                    handles=processes_info.get("handles") or "—",
+                    uptime=overview.get("uptimeHours") or "—",
+                    recording=recording,
+                ),
+                icon=icon(),
+                group=group_overview,
+                group_score=100,
+                actions=[
+                    open_argus,
+                    self._change_query_action(
+                        "history_yesterday",
+                        await tr.text("action.view_yesterday_history"),
+                        "argus history",
+                    ),
                 ],
             )
         )
 
+        group_top = await tr.text("group.top_processes")
+        for row in top.get("processes") or []:
+            add(
+                await self._process_result(
+                    tr,
+                    row,
+                    detail=None,
+                    executable=executable,
+                    confirm=confirm,
+                    group=group_top,
+                    group_score=90,
+                )
+            )
+        return results
+
+    # -- processes -----------------------------------------------------------
+
+    async def _process_results(
+        self,
+        ctx: Context,
+        tr: Translator,
+        sort: str,
+        name_filter: str,
+        search: bool = False,
+    ) -> list[Result]:
+        executable = await self._executable(ctx)
+        limit = await self._limit(ctx)
+        arguments: dict[str, Any] = {"sortBy": sort, "limit": limit}
+        if name_filter:
+            arguments["nameContains"] = name_filter
+        answer = await self._call(ctx, "list_processes", arguments, cache_ttl=1.0)
+        rows = answer.get("processes") or []
+        confirm = await self._confirm_end(ctx)
+        open_argus = await self._open_argus_action(tr, executable)
+        if not rows:
+            title = await tr.text("process.no_match_title", name=name_filter) if name_filter else await tr.text("process.no_data_title")
+            return [
+                Result(
+                    title=title,
+                    sub_title=await tr.text("process.empty_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[open_argus],
+                )
+            ]
+
+        if search:
+            group = await tr.text("group.search_results")
+        else:
+            resource = await tr.text(RESOURCE_KEYS.get(sort, sort))
+            group = await tr.text("group.sorted_by", resource=resource)
+        details = await self._fetch_details(ctx, rows[:DETAIL_FETCH_LIMIT])
+        results: list[Result] = []
+        for index, row in enumerate(rows):
+            result = await self._process_result(
+                tr,
+                row,
+                detail=details.get(int(row.get("pid") or 0)),
+                executable=executable,
+                confirm=confirm,
+                group=group,
+                group_score=100,
+                tail_mode=sort,
+            )
+            result.score = 1000 - index
+            results.append(result)
+        if answer.get("note"):
+            results.append(
+                Result(
+                    title=await tr.text("process.network_unmeasured_title"),
+                    sub_title=await tr.text("process.network_unmeasured_subtitle"),
+                    icon=icon(),
+                    score=1,
+                    actions=[open_argus],
+                )
+            )
+        return results
+
+    async def _fetch_details(
+        self,
+        ctx: Context,
+        rows: list[dict[str, Any]],
+    ) -> dict[int, dict[str, Any]]:
+        details: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            pid = int(row.get("pid") or 0)
+            if pid <= 0:
+                continue
+            try:
+                details[pid] = await self._call(ctx, "get_process", {"pid": pid}, cache_ttl=5.0)
+            except ArgusError:
+                continue  # process may have exited between the two calls
+        return details
+
+    async def _process_tails(
+        self,
+        tr: Translator,
+        row: dict[str, Any],
+        mode: str = "cpu",
+    ) -> list[ResultTail]:
+        if mode == "none":
+            return []
+        cpu = _num(row.get("cpuPercent"))
+        memory = _num(row.get("memoryMiB"))
+        gpu = _num(row.get("gpuPercent"))
+        vram = _num(row.get("gpuMemoryMiB"))
+        profiles = {
+            "cpu": ("cpu", "memory"),
+            "memory": ("memory", "cpu"),
+            "gpu": ("gpu", "vram", "cpu", "memory"),
+        }
+        order = profiles.get(mode, profiles["cpu"])
+        tails: list[ResultTail] = []
+        for metric in order:
+            if len(tails) >= 2:
+                break
+            if metric == "cpu" and cpu is not None:
+                tails.append(tail(await tr.text("process.tail_cpu", value=fmt_percent(cpu))))
+            elif metric == "memory" and memory is not None:
+                tails.append(
+                    tail(
+                        await tr.text("process.tail_memory", value=fmt_mib_compact(memory)),
+                        tooltip=await tr.text("process.tail_memory", value=fmt_mib(memory)),
+                    )
+                )
+            elif metric == "gpu" and gpu is not None and gpu > 0:
+                tails.append(tail(await tr.text("process.tail_gpu", value=fmt_percent(gpu))))
+            elif metric == "vram" and vram is not None and vram > 0:
+                tails.append(
+                    tail(
+                        await tr.text("process.tail_vram", value=fmt_mib_compact(vram)),
+                        tooltip=await tr.text("process.tail_vram", value=fmt_mib(vram)),
+                    )
+                )
+        return tails
+
+    async def _process_result(
+        self,
+        tr: Translator,
+        row: dict[str, Any],
+        detail: dict[str, Any] | None,
+        executable: str,
+        confirm: bool,
+        group: str = "",
+        group_score: float = 0,
+        tail_mode: str = "cpu",
+        preview_hidden: bool = True,
+    ) -> Result:
+        pid = int(row.get("pid") or 0)
+        name = str(row.get("name") or await tr.text("generic.unknown_process"))
+        description = str(row.get("description") or "")
+        path = expand_path(str((detail or {}).get("path") or ""))
+        subtitle_parts = [f"PID {pid}"]
+        if description and description.lower() != name.lower():
+            subtitle_parts.append(description)
+        flags = row.get("flags") or []
+        flag_keys = {
+            "suspended": "process.flag.suspended",
+            "efficiencyMode": "process.flag.efficiency",
+            "elevated": "process.flag.elevated",
+        }
+        for flag in flags:
+            key = flag_keys.get(str(flag))
+            subtitle_parts.append(await tr.text(key) if key else str(flag))
+
+        result_icon = WoxImage(image_type=WoxImageType.FILE_ICON, image_data=path) if path_is_openable(path) else icon()
+        actions: list[ResultAction] = [await self._open_argus_action(tr, executable)]
+        actions.append(self._change_query_action("details", await tr.text("action.view_details"), f"argus pid {pid}"))
+        actions.append(self._copy_action("copy_pid", await tr.text("action.copy_pid"), str(pid)))
+        if path:
+            actions.append(self._copy_action("copy_path", await tr.text("action.copy_path"), path))
+            if path_is_openable(path):
+                actions.append(await self._open_folder_action(tr, path))
+        if pid > 4:  # never offer to end System / idle pseudo-processes
+            actions.append(
+                await self._end_process_action(
+                    tr,
+                    name,
+                    pid,
+                    str(row.get("startedAt") or (detail or {}).get("startedAt") or ""),
+                    confirm,
+                )
+            )
+        return Result(
+            title=name,
+            sub_title=" · ".join(subtitle_parts),
+            icon=result_icon,
+            group=group,
+            group_score=group_score,
+            tails=await self._process_tails(tr, row, tail_mode),
+            preview=markdown_preview(await self._process_preview(tr, row, detail), hidden=preview_hidden),
+            actions=actions,
+        )
+
+    async def _process_preview(
+        self,
+        tr: Translator,
+        row: dict[str, Any],
+        detail: dict[str, Any] | None,
+    ) -> str:
+        name = str(row.get("name") or (detail or {}).get("name") or await tr.text("generic.unknown_process"))
+        lines = [
+            await tr.text(
+                "process.preview.title",
+                name=md_escape(name),
+                pid=row.get("pid") or (detail or {}).get("pid") or "—",
+            ),
+            "",
+        ]
+        lines.append(
+            await tr.text(
+                "process.preview.stats",
+                cpu=fmt_percent(row.get("cpuPercent")),
+                memory=fmt_mib(row.get("memoryMiB")),
+                gpu=fmt_percent(row.get("gpuPercent")),
+                vram=fmt_mib(row.get("gpuMemoryMiB")),
+            )
+        )
+        disk_read = await tr.text("label.disk_read")
+        disk_write = await tr.text("label.disk_write")
+        lines.append(f"- {fmt_pair(row.get('diskReadKiBps'), row.get('diskWriteKiBps'), disk_read, disk_write)}")
+        if row.get("networkKiBps") is not None:
+            lines.append(await tr.text("process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
+        if detail is None:
+            lines.append("")
+            lines.append(await tr.text("process.preview.hint"))
+            return "\n".join(lines)
+
+        path = expand_path(str(detail.get("path") or ""))
+        if path:
+            lines.append(await tr.text("process.preview.path", path=path))
+        if detail.get("company") or detail.get("version"):
+            lines.append(
+                await tr.text(
+                    "process.preview.publisher",
+                    company=md_escape(str(detail.get("company") or "—")),
+                    version=md_escape(str(detail.get("version") or "—")),
+                )
+            )
+        parent = detail.get("parent") or {}
+        if parent:
+            lines.append(
+                await tr.text(
+                    "process.preview.parent",
+                    name=md_escape(str(parent.get("name") or "—")),
+                    pid=parent.get("pid") or "—",
+                )
+            )
+        children = detail.get("children") or {}
+        if children.get("count"):
+            separator = await tr.text("list.separator")
+            names = separator.join(md_escape(str(item)) for item in children.get("names") or [])
+            names_text = await tr.text("process.preview.children_names", names=names) if names else ""
+            lines.append(
+                await tr.text(
+                    "process.preview.children",
+                    count=children.get("count"),
+                    names=names_text,
+                )
+            )
+        windows = detail.get("windows") or []
+        if windows:
+            window_separator = await tr.text("list.separator_semicolon")
+            lines.append(
+                await tr.text(
+                    "process.preview.windows",
+                    titles=window_separator.join(md_escape(str(title)) for title in windows),
+                )
+            )
+        lines.append(
+            await tr.text(
+                "process.preview.runtime",
+                threads=detail.get("threads") or "—",
+                handles=detail.get("handles") or "—",
+                started=detail.get("startedAt") or "—",
+            )
+        )
+        states: list[str] = []
+        if detail.get("elevated"):
+            states.append(await tr.text("process.state.elevated"))
+        if detail.get("suspended"):
+            states.append(await tr.text("process.state.suspended"))
+        if detail.get("efficiencyMode"):
+            states.append(await tr.text("process.state.efficiency"))
+        if states:
+            separator = await tr.text("list.separator")
+            lines.append(await tr.text("process.preview.state", states=separator.join(states)))
+        return "\n".join(lines)
+
+    async def _pid_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        text = argument.strip()
+        if not text.isdigit():
+            sort_cpu = await tr.text("action.sort_processes", resource=await tr.text("resource.cpu"))
+            return [
+                Result(
+                    title=await tr.text("pid.prompt_title"),
+                    sub_title=await tr.text("pid.prompt_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[self._change_query_action("sort_cpu", sort_cpu, "argus cpu")],
+                )
+            ]
+        pid = int(text)
+        detail = await self._call(ctx, "get_process", {"pid": pid}, cache_ttl=2.0)
+        confirm = await self._confirm_end(ctx)
+        row = {
+            "pid": detail.get("pid"),
+            "name": detail.get("name"),
+            "description": detail.get("description"),
+            "startedAt": detail.get("startedAt"),
+            "cpuPercent": detail.get("cpuPercent"),
+            "memoryMiB": detail.get("privateMemoryMiB"),
+            "diskReadKiBps": detail.get("diskReadKiBps"),
+            "diskWriteKiBps": detail.get("diskWriteKiBps"),
+            "networkKiBps": None,
+            "gpuPercent": detail.get("gpuPercent"),
+            "gpuMemoryMiB": detail.get("gpuDedicatedMiB"),
+        }
+        if detail.get("networkReceiveKiBps") is not None or detail.get("networkSendKiBps") is not None:
+            row["networkKiBps"] = (_num(detail.get("networkReceiveKiBps")) or 0) + (_num(detail.get("networkSendKiBps")) or 0)
+        result = await self._process_result(
+            tr,
+            row,
+            detail=detail,
+            executable=executable,
+            confirm=confirm,
+            tail_mode="none",
+            preview_hidden=False,
+        )
+        result.score = 1000
+        # The detail action would point at this same query; drop it.
+        result.actions = [action for action in result.actions if action.id != "details"]
+        return [result]
+
+    # -- history -------------------------------------------------------------
+
+    async def _history_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        moment = history_moment(argument)
+        if moment is not None and history_range(argument) is None:
+            return await self._history_moment_results(ctx, tr, executable, moment)
+        parsed = history_range(argument)
+        if parsed is None:
+            return [
+                Result(
+                    title=await tr.text("history.invalid_title"),
+                    sub_title=await tr.text("history.invalid_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[
+                        self._change_query_action(
+                            "history_yesterday",
+                            await tr.text("action.view_yesterday"),
+                            "argus history yesterday",
+                        )
+                    ],
+                )
+            ]
+        start, end, label = parsed
+        if label.startswith("history.range."):
+            label = await tr.text(label)
+        limit = await self._limit(ctx)
+        top = await self._call(
+            ctx,
+            "get_history_processes",
+            {"from": start.isoformat(timespec="seconds"), "to": end.isoformat(timespec="seconds"), "sortBy": "cpu", "limit": limit},
+            cache_ttl=30.0,
+        )
+        events = await self._call(
+            ctx,
+            "find_history_events",
+            {"from": start.isoformat(timespec="seconds"), "to": end.isoformat(timespec="seconds"), "limit": 10},
+            cache_ttl=30.0,
+        )
+        results: list[Result] = []
+        score = 1000.0
+        open_argus = await self._open_argus_action(tr, executable)
+
+        recorded = _num(top.get("recordedSeconds")) or 0
+        results.append(
+            Result(
+                title=await tr.text("history.summary.title", label=label),
+                sub_title=await tr.text(
+                    "history.summary.subtitle",
+                    start=f"{start:%Y-%m-%d %H:%M}",
+                    end=f"{end:%Y-%m-%d %H:%M}",
+                    hours=f"{recorded / 3600:.1f}",
+                    count=top.get("listed") or 0,
+                ),
+                icon=icon(),
+                score=score,
+                group=await tr.text("group.history"),
+                group_score=100,
+                preview=markdown_preview(await tr.text("history.note_preview"), hidden=True),
+                actions=[
+                    open_argus,
+                    self._change_query_action(
+                        "history_today",
+                        await tr.text("action.view_today"),
+                        "argus history today",
+                    ),
+                    self._change_query_action(
+                        "history_7d",
+                        await tr.text("action.view_last_7_days"),
+                        "argus history 7d",
+                    ),
+                ],
+            )
+        )
+        score -= 1
+        search_same_name = await tr.text("action.search_same_name")
+        copy_program_name = await tr.text("action.copy_program_name")
+        group_top_programs = await tr.text("group.top_programs")
+        unknown_program = await tr.text("generic.unknown_program")
+
+        for row in top.get("processes") or []:
+            name = str(row.get("name") or unknown_program)
+            history_tails: list[ResultTail] = []
+            if _num(row.get("cpuAveragePercent")) is not None or _num(row.get("cpuPeakPercent")) is not None:
+                history_tails.append(
+                    tail(
+                        await tr.text(
+                            "history.process.tail_cpu",
+                            average=fmt_percent(row.get("cpuAveragePercent")),
+                            peak=fmt_percent(row.get("cpuPeakPercent")),
+                        )
+                    )
+                )
+            gpu_average = _num(row.get("gpuAveragePercent"))
+            if gpu_average is not None and gpu_average > 0:
+                history_tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_average))))
+            results.append(
+                Result(
+                    title=name,
+                    sub_title=await tr.text(
+                        "history.process.subtitle",
+                        pid=row.get("pid") or "—",
+                        memory_peak=fmt_mib(row.get("memoryPeakMiB")),
+                        disk_read=fmt_mib(row.get("diskReadMiB")),
+                        disk_write=fmt_mib(row.get("diskWriteMiB")),
+                        network=fmt_mib(row.get("networkMiB")),
+                        first_seen=row.get("firstSeen") or "",
+                        last_seen=row.get("lastSeen") or "",
+                    ),
+                    icon=icon(),
+                    score=score,
+                    group=group_top_programs,
+                    group_score=90,
+                    tails=history_tails,
+                    actions=[
+                        self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
+                        self._copy_action("copy_program_name", copy_program_name, name),
+                        open_argus,
+                    ],
+                )
+            )
+            score -= 1
+
+        resource_keys = {
+            "cpu": "resource.cpu",
+            "cpuTemperature": "resource.cpu_temperature",
+            "memory": "resource.memory",
+            "gpu": "resource.gpu",
+            "network": "resource.network",
+            "disk": "resource.disk",
+        }
+        group_events = await tr.text("group.history_events")
+        for event in events.get("events") or []:
+            event_range = await tr.text(
+                "history.event.range",
+                start=event.get("from") or "",
+                end=event.get("to") or "",
+            )
+            if event.get("kind") == "notRecorded":
+                title = await tr.text("history.event.not_recorded")
+                subtitle = await tr.text(
+                    "history.event.not_recorded_subtitle",
+                    range=event_range,
+                    reason=event.get("reason") or "",
+                )
+                tails: list[ResultTail] = []
+            else:
+                resource = str(event.get("resource") or "")
+                resource_key = resource_keys.get(resource)
+                resource_label = await tr.text(resource_key) if resource_key else resource
+                top_program = event.get("topProgram") or {}
+                title = await tr.text("history.event.high_usage_title", resource=resource_label)
+                subtitle = event_range
+                if top_program.get("name"):
+                    subtitle += await tr.text(
+                        "history.event.top_program",
+                        name=top_program.get("name"),
+                        share=fmt_percent(top_program.get("sharePercent")),
+                    )
+                tails = [
+                    tail(
+                        await tr.text(
+                            "history.event.peak",
+                            peak=event.get("peak") or "—",
+                            unit=event.get("unit") or "",
+                        ),
+                        ResultTailTextCategory.WARNING,
+                    )
+                ]
+            results.append(
+                Result(
+                    title=title,
+                    sub_title=subtitle,
+                    icon=icon(),
+                    score=score,
+                    group=group_events,
+                    group_score=80,
+                    tails=tails,
+                    actions=[open_argus],
+                )
+            )
+            score -= 1
+        return results
+
+    async def _history_moment_results(
+        self,
+        ctx: Context,
+        tr: Translator,
+        executable: str,
+        moment: datetime,
+    ) -> list[Result]:
+        limit = await self._limit(ctx)
+        answer = await self._call(
+            ctx,
+            "get_history_moment",
+            {"at": moment.isoformat(timespec="seconds"), "limit": limit},
+            cache_ttl=30.0,
+        )
+        system = answer.get("system") or {}
+        system_text = " · ".join(f"{key} {value}" for key, value in system.items() if value is not None)
+        open_argus = await self._open_argus_action(tr, executable)
+        results = [
+            Result(
+                title=await tr.text("history.moment.title", time=f"{moment:%Y-%m-%d %H:%M}"),
+                sub_title=system_text
+                or await tr.text(
+                    "history.moment.subtitle_default",
+                    count=answer.get("programCount") or 0,
+                ),
+                icon=icon(),
+                score=1000,
+                group=await tr.text("group.history_moment"),
+                group_score=100,
+                actions=[open_argus],
+            )
+        ]
+        disk_read = await tr.text("label.disk_read")
+        disk_write = await tr.text("label.disk_write")
+        search_same_name = await tr.text("action.search_same_name")
+        group_top_at_time = await tr.text("group.top_processes_at_time")
+        unknown_program = await tr.text("generic.unknown_program")
+        for index, row in enumerate(answer.get("processes") or []):
+            name = str(row.get("name") or unknown_program)
+            moment_tails: list[ResultTail] = []
+            if _num(row.get("cpuPercent")) is not None:
+                moment_tails.append(tail(await tr.text("process.tail_cpu", value=fmt_percent(row.get("cpuPercent")))))
+            gpu = _num(row.get("gpuPercent"))
+            if gpu is not None and gpu > 0:
+                moment_tails.append(tail(await tr.text("process.tail_gpu", value=fmt_percent(gpu))))
+            results.append(
+                Result(
+                    title=name,
+                    sub_title=await tr.text(
+                        "history.moment.process.subtitle",
+                        pid=row.get("pid") or "—",
+                        memory=fmt_mib(row.get("memoryMiB")),
+                        disk=fmt_pair(row.get("diskReadKiBps"), row.get("diskWriteKiBps"), disk_read, disk_write),
+                        network=fmt_kibps(row.get("networkKiBps")),
+                    ),
+                    icon=icon(),
+                    score=999 - index,
+                    group=group_top_at_time,
+                    group_score=90,
+                    tails=moment_tails,
+                    actions=[
+                        self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
+                        open_argus,
+                    ],
+                )
+            )
+        return results
+
+    # -- services and startup items ------------------------------------------
+
+    async def _service_results(self, ctx: Context, tr: Translator, name_filter: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        limit = min(50, (await self._limit(ctx)) * 2)
+        arguments: dict[str, Any] = {"state": "all", "limit": limit}
+        if name_filter:
+            arguments["nameContains"] = name_filter
+        answer = await self._call(ctx, "list_services", arguments, cache_ttl=5.0)
+        rows = answer.get("services") or []
+        open_argus = await self._open_argus_action(tr, executable)
+        if not rows:
+            title = await tr.text("service.no_match_title", name=name_filter) if name_filter else await tr.text("service.no_data_title")
+            return [
+                Result(
+                    title=title,
+                    sub_title=await tr.text(
+                        "service.empty_subtitle",
+                        total=answer.get("total") or 0,
+                        running=answer.get("running") or 0,
+                    ),
+                    icon=icon(),
+                    score=1000,
+                    actions=[open_argus],
+                )
+            ]
+        state_keys = {"running": "service.state.running", "stopped": "service.state.stopped"}
+        start_keys = {
+            "auto": "service.start.auto",
+            "automatic": "service.start.automatic",
+            "manual": "service.start.manual",
+            "demand": "service.start.demand",
+            "disabled": "service.start.disabled",
+            "boot": "service.start.boot",
+            "system": "service.start.system",
+        }
+        unknown = await tr.text("generic.unknown")
+        results: list[Result] = []
+        copy_service_name = await tr.text("action.copy_service_name")
+        view_host_process = await tr.text("action.view_host_process")
+        copy_path = await tr.text("action.copy_path")
+        distance = " · "
+        for index, row in enumerate(rows):
+            name = str(row.get("name") or "")
+            display_name = str(row.get("displayName") or name)
+            state = str(row.get("state") or "")
+            start_type = str(row.get("startType") or "")
+            pid = row.get("pid")
+            path = service_image_path(name)
+            state_key = state_keys.get(state)
+            state_label = await tr.text(state_key) if state_key else (state or unknown)
+            start_key = start_keys.get(start_type.lower())
+            start_label = await tr.text(start_key) if start_key else (start_type or unknown)
+            subtitle = await tr.text(
+                "service.subtitle_base",
+                name=name,
+                start_type=start_label,
+            )
+            if pid:
+                subtitle += f"{distance}PID {pid}"
+            if row.get("sharedProcess"):
+                subtitle += f"{distance}{await tr.text('service.shared_process')}"
+            actions: list[ResultAction] = [open_argus]
+            actions.append(self._copy_action("copy_service_name", copy_service_name, name))
+            if pid:
+                actions.append(self._change_query_action("view_host_process", view_host_process, f"argus pid {pid}"))
+            if path:
+                actions.append(self._copy_action("copy_path", copy_path, path))
+                if path_is_openable(path):
+                    actions.append(await self._open_folder_action(tr, path))
+            results.append(
+                Result(
+                    title=display_name,
+                    sub_title=subtitle,
+                    icon=(WoxImage(image_type=WoxImageType.FILE_ICON, image_data=path) if path_is_openable(path) else icon()),
+                    score=1000 - index,
+                    group=await tr.text(
+                        "group.services",
+                        total=answer.get("total") or 0,
+                        running=answer.get("running") or 0,
+                    ),
+                    group_score=100,
+                    tails=[
+                        tail(
+                            state_label,
+                            ResultTailTextCategory.SUCCESS if state == "running" else ResultTailTextCategory.DEFAULT,
+                        )
+                    ],
+                    actions=actions,
+                )
+            )
+        return results
+
+    async def _startup_results(self, ctx: Context, tr: Translator, name_filter: str) -> list[Result]:
+        executable = await self._executable(ctx)
+        answer = await self._call(ctx, "list_startup_items", {}, cache_ttl=5.0)
+        items = answer.get("items") or []
+        needle = name_filter.strip().lower()
+        if needle:
+            items = [
+                item
+                for item in items
+                if needle in str(item.get("name") or "").lower()
+                or needle in str(item.get("publisher") or "").lower()
+                or needle in str(item.get("program") or "").lower()
+            ]
+        limit = min(50, (await self._limit(ctx)) * 2)
+        items = items[:limit]
+        open_argus = await self._open_argus_action(tr, executable)
+        if not items:
+            title = await tr.text("startup.no_match_title", name=name_filter) if name_filter else await tr.text("startup.no_data_title")
+            return [
+                Result(
+                    title=title,
+                    sub_title=await tr.text("startup.empty_subtitle"),
+                    icon=icon(),
+                    score=1000,
+                    actions=[open_argus],
+                )
+            ]
+        results: list[Result] = []
+        copy_startup_name = await tr.text("action.copy_startup_name")
+        copy_path = await tr.text("action.copy_path")
+        unnamed_startup = await tr.text("generic.unnamed_startup")
+        publisher_unknown = await tr.text("generic.publisher_unknown")
+        needs_admin = await tr.text("startup.needs_admin")
+        program_missing = await tr.text("startup.program_missing")
+        enabled_label = await tr.text("startup.enabled")
+        disabled_label = await tr.text("startup.disabled")
+        for index, item in enumerate(items):
+            name = str(item.get("name") or unnamed_startup)
+            program = expand_path(str(item.get("program") or ""))
+            enabled = bool(item.get("enabled"))
+            subtitle_parts = [str(item.get("publisher") or publisher_unknown)]
+            if item.get("location"):
+                subtitle_parts.append(str(item["location"]))
+            if item.get("needsAdmin"):
+                subtitle_parts.append(needs_admin)
+            if item.get("programExists") is False:
+                subtitle_parts.append(program_missing)
+            actions: list[ResultAction] = [open_argus]
+            actions.append(self._copy_action("copy_startup_name", copy_startup_name, name))
+            if program:
+                actions.append(self._copy_action("copy_path", copy_path, program))
+                if path_is_openable(program):
+                    actions.append(await self._open_folder_action(tr, program))
+            results.append(
+                Result(
+                    title=name,
+                    sub_title=" · ".join(subtitle_parts),
+                    icon=(WoxImage(image_type=WoxImageType.FILE_ICON, image_data=program) if path_is_openable(program) else icon()),
+                    score=1000 - index,
+                    group=await tr.text("group.startup"),
+                    group_score=100,
+                    tails=[
+                        tail(
+                            enabled_label if enabled else disabled_label,
+                            ResultTailTextCategory.SUCCESS if enabled else ResultTailTextCategory.DEFAULT,
+                        )
+                    ],
+                    actions=actions,
+                )
+            )
         return results
 
 
-plugin = MyPlugin()
+plugin = ArgusPlugin()

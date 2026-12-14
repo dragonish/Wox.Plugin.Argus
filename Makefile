@@ -65,6 +65,8 @@ ifeq ($(OS),Windows_NT)
 	Copy-Item 'plugin.json' -Destination '$(DIST_DIR)\plugin.json' -Force
 	New-Item -ItemType Directory -Force -Path '$(DIST_DIR)\images' | Out-Null
 	Copy-Item 'images\*' -Destination '$(DIST_DIR)\images' -Recurse -Force
+	New-Item -ItemType Directory -Force -Path '$(DIST_DIR)\lang' | Out-Null
+	Copy-Item 'lang\*' -Destination '$(DIST_DIR)\lang' -Recurse -Force
 else
 	rm -rf $(DIST_DIR)
 	mkdir -p $(DIST_DIR)/dependencies
@@ -79,6 +81,8 @@ else
 	cp plugin.json $(DIST_DIR)/plugin.json
 	mkdir -p $(DIST_DIR)/images
 	cp images/* $(DIST_DIR)/images/
+	mkdir -p $(DIST_DIR)/lang
+	cp lang/*.json $(DIST_DIR)/lang/
 endif
 
 package: check-init build

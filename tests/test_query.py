@@ -1,26 +1,656 @@
+import asyncio
+import json
+import os
+import re
+import sys
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from wox_plugin import Context, Query, QueryEnv, QueryType, Selection
 
-from src.main import MyPlugin
+from src.main import (
+    ArgusError,
+    ArgusMcpClient,
+    ArgusPlugin,
+    find_argus_executable,
+    fmt_kibps,
+    fmt_mib,
+    fmt_mib_compact,
+    history_moment,
+    history_range,
+    parse_query,
+)
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_TRANSLATIONS: dict[str, dict[str, str]] = {}
 
 
-class TestMyPlugin(unittest.TestCase):
-    def setUp(self):
-        self.plugin = MyPlugin()
+def load_translations(locale: str) -> dict[str, str]:
+    if locale not in _TRANSLATIONS:
+        path = _PROJECT_ROOT / "lang" / f"{locale}.json"
+        _TRANSLATIONS[locale] = json.loads(path.read_text(encoding="utf-8"))
+    return _TRANSLATIONS[locale]
 
-    def test_query(self):
-        results = self.plugin.query(
-            Context.new(),
-            Query(
-                id="test",
-                type=QueryType.INPUT,
-                env=QueryEnv(),
-                raw_query="",
-                selection=Selection(),
-            ),
+
+def _load_dotenv(path: Path) -> None:
+    """Load simple KEY=VALUE pairs without overriding real environment variables."""
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("export "):
+            text = text[7:].lstrip()
+        key, separator, value = text.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv(_PROJECT_ROOT / ".env")
+
+OVERVIEW = {
+    "cpu": {
+        "name": "Ryzen 7 5700X",
+        "cores": 8,
+        "logicalProcessors": 16,
+        "usagePercent": 23.4,
+        "kernelPercent": 5.1,
+        "busiestLogicalProcessorPercent": 61.0,
+        "clockMHz": 4600,
+        "packageCelsius": 55.0,
+        "packageWatts": 65.0,
+    },
+    "memory": {
+        "totalMiB": 65536,
+        "usedMiB": 32768,
+        "availableMiB": 32768,
+        "usedPercent": 50.0,
+        "committedMiB": 40960,
+        "commitLimitMiB": 73728,
+        "cachedMiB": 8192,
+    },
+    "gpus": [
+        {
+            "name": "RTX 4070",
+            "usagePercent": 12.0,
+            "dedicatedUsedMiB": 4096,
+            "dedicatedTotalMiB": 12288,
+            "sharedUsedMiB": 512,
+            "celsius": 48.0,
+            "watts": 90.0,
+        }
+    ],
+    "disks": [{"model": "WD_BLACK SN850X", "volumes": ["C:"], "activePercent": 3.0, "readKiBps": 2048, "writeKiBps": 1024}],
+    "networkAdapters": [{"name": "Ethernet", "description": "Realtek Gaming 2.5GbE", "receiveKiBps": 5120, "sendKiBps": 640}],
+    "processes": {"count": 320, "threads": 5400, "handles": 180000},
+    "uptimeHours": 26.5,
+    "history": {"recording": True},
+}
+
+PROCESS_ROW = {
+    "pid": 4242,
+    "name": "chrome.exe",
+    "description": "Google Chrome",
+    "startedAt": "2026-12-14T09:00:00+08:00",
+    "cpuPercent": 18.2,
+    "memoryMiB": 1536,
+    "diskReadKiBps": 128,
+    "diskWriteKiBps": 64,
+    "networkKiBps": 2048,
+    "gpuPercent": 4.5,
+    "gpuMemoryMiB": 768,
+}
+
+PROCESS_DETAIL = {
+    "pid": 4242,
+    "name": "chrome.exe",
+    "description": "Google Chrome",
+    "company": "Google LLC",
+    "version": "143.0.0.0",
+    "path": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "startedAt": "2026-12-14T09:00:00+08:00",
+    "parent": {"pid": 1000, "name": "explorer.exe"},
+    "children": {"count": 12, "names": ["chrome.exe"]},
+    "windows": ["Example - Google Chrome"],
+    "cpuPercent": 18.2,
+    "privateMemoryMiB": 1536,
+    "diskReadKiBps": 128,
+    "diskWriteKiBps": 64,
+    "networkReceiveKiBps": 1536,
+    "networkSendKiBps": 512,
+    "gpuPercent": 4.5,
+    "gpuDedicatedMiB": 768,
+    "threads": 48,
+    "handles": 1200,
+    "elevated": False,
+    "suspended": False,
+    "efficiencyMode": False,
+}
+
+
+class FakeApi:
+    def __init__(self, locale: str = "en_US") -> None:
+        self.locale = locale
+        self.translations = load_translations(locale)
+        self.settings = {"argus_path": "", "result_limit": "15", "confirm_end_process": "true"}
+        self.copied: list[str] = []
+        self.toasts: list[str] = []
+        self.changed_queries: list[str] = []
+
+    def tr(self, key: str, **params: Any) -> str:
+        text = self.translations.get(key, key)
+        return text.format(**params) if params else text
+
+    async def get_translation(self, ctx: Any, key: str) -> str:
+        return self.translations.get(key, key)
+
+    async def get_setting(self, ctx: Any, key: str) -> str:
+        return self.settings.get(key, "")
+
+    async def on_setting_changed(self, ctx: Any, callback: Any) -> None:
+        return None
+
+    async def copy(self, ctx: Any, params: Any) -> None:
+        self.copied.append(params.text)
+
+    async def show_toast_msg(self, ctx: Any, option: Any) -> None:
+        self.toasts.append(option.message)
+
+    async def change_query(self, ctx: Any, param: Any) -> None:
+        self.changed_queries.append(param.query_text or "")
+
+    async def refresh_query(self, ctx: Any, param: Any) -> None:
+        return None
+
+    async def log(self, ctx: Any, level: Any, message: str) -> None:
+        return None
+
+
+def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple[str, dict[str, Any]]]]:
+    plugin = ArgusPlugin()
+    api = FakeApi(locale)
+    plugin.api = api  # type: ignore[assignment]
+    plugin.executable_override = find_argus_executable() or "argus.exe"
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        calls.append((tool, arguments))
+        if tool == "get_overview":
+            return OVERVIEW
+        if tool == "list_processes":
+            return {"matched": 1, "shown": 1, "processes": [PROCESS_ROW]}
+        if tool == "get_process":
+            if arguments.get("pid") == 4242:
+                return PROCESS_DETAIL
+            raise ArgusError("query_rejected", raw_message="No process was running at the latest sample.")
+        if tool == "get_history_processes":
+            return {
+                "recordedSeconds": 72000,
+                "listed": 2,
+                "processes": [
+                    {
+                        "name": "chrome.exe",
+                        "pid": 4242,
+                        "cpuAveragePercent": 9.5,
+                        "cpuPeakPercent": 88.0,
+                        "memoryPeakMiB": 4096,
+                        "diskReadMiB": 1024,
+                        "diskWriteMiB": 512,
+                        "networkMiB": 2048,
+                        "gpuAveragePercent": 3.0,
+                        "firstSeen": "2026-12-13T08:00:00+08:00",
+                        "lastSeen": "2026-12-13T23:00:00+08:00",
+                    }
+                ],
+            }
+        if tool == "find_history_events":
+            return {
+                "found": 1,
+                "events": [
+                    {
+                        "kind": "highUsage",
+                        "resource": "cpu",
+                        "from": "2026-12-13T14:00:00+08:00",
+                        "to": "2026-12-13T14:20:00+08:00",
+                        "peak": 97.0,
+                        "unit": "%",
+                        "topProgram": {"name": "ffmpeg.exe", "sharePercent": 71.0},
+                    }
+                ],
+            }
+        if tool == "get_history_moment":
+            return {"at": arguments["at"], "system": {"cpu": 80.0}, "programCount": 90, "processes": [PROCESS_ROW]}
+        if tool == "list_services":
+            return {
+                "total": 240,
+                "running": 120,
+                "matched": 1,
+                "services": [
+                    {
+                        "name": "Spooler",
+                        "displayName": "Print Spooler",
+                        "state": "running",
+                        "startType": "auto",
+                        "pid": 3000,
+                        "sharedProcess": True,
+                    }
+                ],
+            }
+        if tool == "list_startup_items":
+            return {
+                "items": [
+                    {
+                        "name": "Argus",
+                        "publisher": "Ray-lea",
+                        "enabled": True,
+                        "location": "HKCU Run",
+                        "needsAdmin": False,
+                        "programExists": True,
+                        "program": r"C:\Program Files\Argus\argus.exe",
+                    },
+                    {
+                        "name": "OldTool",
+                        "publisher": "Example",
+                        "enabled": False,
+                        "location": "Startup folder",
+                        "needsAdmin": False,
+                        "programExists": False,
+                        "program": r"C:\Old\tool.exe",
+                    },
+                ]
+            }
+        raise AssertionError(f"unexpected tool {tool}")
+
+    plugin.call_override = fake_call
+    return plugin, api, calls
+
+
+def run_query(plugin: ArgusPlugin, search: str, command: str = "") -> Any:
+    query = Query(
+        id="test",
+        type=QueryType.INPUT,
+        env=QueryEnv(),
+        raw_query=f"argus {command} {search}".strip(),
+        selection=Selection(),
+        trigger_keyword="argus",
+        command=command,
+        search=search,
+    )
+    return asyncio.run(plugin.query(Context.new(), query))
+
+
+class TestParsing(unittest.TestCase):
+    def test_parse_query(self) -> None:
+        self.assertEqual(parse_query("", ""), ("overview", ""))
+        self.assertEqual(parse_query("", "chrome"), ("search", "chrome"))
+        self.assertEqual(parse_query("cpu", ""), ("sort:cpu", ""))
+        self.assertEqual(parse_query("", "mem chrome"), ("sort:memory", "chrome"))
+        self.assertEqual(parse_query("history", "yesterday"), ("history", "yesterday"))
+        self.assertEqual(parse_query("", "services spool"), ("services", "spool"))
+        self.assertEqual(parse_query("", "pid 4242"), ("pid", "4242"))
+
+    def test_history_range(self) -> None:
+        now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        start, end, label = history_range("", now)  # type: ignore[misc]
+        self.assertEqual(label, "history.range.yesterday")
+        self.assertEqual(start.day, 13)
+        self.assertEqual(end.day, 14)
+        self.assertEqual(history_range("yesterday", now)[2], "history.range.yesterday")  # type: ignore[index]
+        self.assertEqual(history_range("2026-12-13", now)[2], "2026-12-13")  # type: ignore[index]
+        self.assertIsNone(history_range("2026-12-13 14:30", now))
+        moment = history_moment("2026-12-13 14:30", now)
+        self.assertIsNotNone(moment)
+        self.assertEqual(moment.hour, 14)  # type: ignore[union-attr]
+
+    def test_formatting(self) -> None:
+        self.assertEqual(fmt_mib(512), "512 MiB")
+        self.assertEqual(fmt_mib(1536), "1.5 GiB")
+        self.assertEqual(fmt_kibps(512), "512 KiB/s")
+        self.assertEqual(fmt_kibps(2048), "2.0 MiB/s")
+        self.assertEqual(fmt_mib(None), "—")
+        self.assertEqual(fmt_mib_compact(512), "512M")
+        self.assertEqual(fmt_mib_compact(1536), "1.5G")
+        self.assertEqual(fmt_mib_compact(None), "—")
+
+    def test_find_executable_configured_missing(self) -> None:
+        self.assertIsNone(find_argus_executable(r"C:\definitely\missing\argus.exe"))
+
+
+class TestQueries(unittest.TestCase):
+    def test_overview(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.45)
+        titles = [result.title for result in response.results]
+        self.assertTrue(any(title.startswith("CPU 23.4%") for title in titles))
+        self.assertTrue(any("RTX 4070" in title for title in titles))
+        self.assertTrue(any(title == "chrome.exe" for title in titles))
+        cpu_result = next(result for result in response.results if result.title.startswith("CPU 23.4%"))
+        gpu_result = next(result for result in response.results if "RTX 4070" in result.title)
+        memory_result = next(result for result in response.results if result.title == api.tr("overview.memory.title", percent="50.0%"))
+        self.assertEqual(cpu_result.tails, [])
+        self.assertEqual(gpu_result.tails, [])
+        self.assertTrue(cpu_result.preview.default_hidden)
+        self.assertEqual(len(memory_result.tails), 1)
+        self.assertEqual(memory_result.tails[0].text, api.tr("overview.memory.tail_cache", value="8.0G"))
+        self.assertEqual(memory_result.tails[0].tooltip, api.tr("overview.memory.tail_cache", value="8.0 GiB"))
+        top_process = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertTrue(top_process.preview.default_hidden)
+        self.assertEqual(
+            [item.text for item in top_process.tails],
+            [
+                api.tr("process.tail_cpu", value="18.2%"),
+                api.tr("process.tail_memory", value="1.5G"),
+            ],
         )
-        self.assertIsNotNone(results)
+        self.assertEqual([tool for tool, _ in calls], ["get_overview", "list_processes"])
+
+    def test_search_process_with_detail_preview(self) -> None:
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "chrome")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.45)
+        result = response.results[0]
+        self.assertEqual(result.title, "chrome.exe")
+        self.assertIn("PID 4242", result.sub_title)
+        self.assertIn("Google Chrome", result.sub_title)
+        self.assertNotIn(api.tr("label.disk_read"), result.sub_title)
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [
+                api.tr("process.tail_cpu", value="18.2%"),
+                api.tr("process.tail_memory", value="1.5G"),
+            ],
+        )
+        self.assertEqual(result.tails[1].tooltip, api.tr("process.tail_memory", value="1.5 GiB"))
+        self.assertTrue(result.preview.default_hidden)
+        self.assertIn("explorer.exe", result.preview.preview_data)
+        self.assertIn("Example - Google Chrome", result.preview.preview_data)
+        actions = {action.id: action.name for action in result.actions}
+        self.assertEqual(actions["open_argus"], api.tr("action.open_argus"))
+        self.assertEqual(actions["details"], api.tr("action.view_details"))
+        self.assertEqual(actions["copy_pid"], api.tr("action.copy_pid"))
+        self.assertEqual(actions["copy_path"], api.tr("action.copy_path"))
+        self.assertEqual(actions["open_folder"], api.tr("action.open_containing_folder"))
+        self.assertEqual(actions["end_process"], api.tr("action.end_process_ellipsis"))
+        self.assertIn(api.tr("process.preview.parent", name="explorer.exe", pid=1000), result.preview.preview_data)
+
+    def test_process_tail_profiles(self) -> None:
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "", command="mem")
+        self.assertEqual(
+            [item.text for item in response.results[0].tails],
+            [
+                api.tr("process.tail_memory", value="1.5G"),
+                api.tr("process.tail_cpu", value="18.2%"),
+            ],
+        )
+
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "", command="gpu")
+        self.assertEqual(
+            [item.text for item in response.results[0].tails],
+            [
+                api.tr("process.tail_gpu", value="4.5%"),
+                api.tr("process.tail_vram", value="768M"),
+            ],
+        )
+
+        plugin, api, _ = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def zero_gpu_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            answer = await base_call(tool, arguments)
+            if tool == "list_processes":
+                return {"processes": [{**PROCESS_ROW, "gpuPercent": 0.0, "gpuMemoryMiB": 0}]}
+            return answer
+
+        plugin.call_override = zero_gpu_call
+        response = run_query(plugin, "", command="gpu")
+        self.assertEqual(
+            [item.text for item in response.results[0].tails],
+            [
+                api.tr("process.tail_cpu", value="18.2%"),
+                api.tr("process.tail_memory", value="1.5G"),
+            ],
+        )
+
+    def test_sort_command(self) -> None:
+        plugin, _, calls = make_plugin()
+        run_query(plugin, "", command="gpu")
+        self.assertEqual(calls[0][0], "list_processes")
+        self.assertEqual(calls[0][1]["sortBy"], "gpu")
+
+    def test_pid_detail(self) -> None:
+        plugin, _, _ = make_plugin()
+        response = run_query(plugin, "4242", command="pid")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.4)
+        self.assertEqual(len(response.results), 1)
+        result = response.results[0]
+        self.assertIn("Google LLC", result.preview.preview_data)
+        self.assertFalse(result.preview.default_hidden)
+        self.assertEqual(result.tails, [])
+
+    def test_history_yesterday(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "yesterday", command="history")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.45)
+        titles = [result.title for result in response.results]
+        summary_title = api.tr("history.summary.title", label=api.tr("history.range.yesterday"))
+        self.assertIn(summary_title, titles)
+        self.assertIn("chrome.exe", titles)
+        self.assertIn(api.tr("history.event.high_usage_title", resource=api.tr("resource.cpu")), titles)
+        summary = next(result for result in response.results if result.title == summary_title)
+        self.assertTrue(summary.preview.default_hidden)
+        program = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertEqual(
+            [item.text for item in program.tails],
+            [
+                api.tr("history.process.tail_cpu", average="9.5%", peak="88.0%"),
+                api.tr("history.process.tail_gpu_avg", value="3.0%"),
+            ],
+        )
+        self.assertEqual([tool for tool, _ in calls], ["get_history_processes", "find_history_events"])
+
+    def test_history_moment(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "2026-12-13 14:30", command="history")
+        self.assertEqual(response.results[0].title, api.tr("history.moment.title", time="2026-12-13 14:30"))
+        self.assertEqual([tool for tool, _ in calls], ["get_history_moment"])
+
+    def test_history_invalid_inputs(self) -> None:
+        now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        self.assertIsNone(history_range("2026-02-30", now))
+        self.assertIsNone(history_moment("25:99", now))
+
+    def test_services_and_startup(self) -> None:
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "spool", command="services")
+        self.assertEqual(response.layout.result_preview_width_ratio, 0.45)
+        self.assertEqual(response.results[0].title, "Print Spooler")
+        self.assertNotIn(api.tr("service.state.running"), response.results[0].sub_title)
+        self.assertEqual(response.results[0].tails[0].text, api.tr("service.state.running"))
+        self.assertEqual(response.results[0].preview.preview_data, "")
+        self.assertEqual(
+            response.results[0].group,
+            api.tr("group.services", total=240, running=120),
+        )
+
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "argus", command="startup")
+        self.assertEqual(len(response.results), 1)
+        self.assertEqual(response.results[0].title, "Argus")
+        self.assertEqual(response.results[0].group, api.tr("group.startup"))
+        self.assertEqual(response.results[0].tails[0].text, api.tr("startup.enabled"))
+        self.assertEqual(response.results[0].preview.preview_data, "")
+
+    def test_argus_not_running_error(self) -> None:
+        plugin, api, _ = make_plugin()
+
+        async def failing(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError("query_rejected", raw_message="Argus is not running.")
+
+        plugin.call_override = failing
+        response = run_query(plugin, "")
+        self.assertEqual(response.results[0].title, api.tr("error.title.argus_not_running"))
+        self.assertEqual(response.results[0].sub_title, api.tr("error.subtitle.argus_not_running"))
+        self.assertEqual(response.results[0].actions[-1].name, api.tr("action.view_help"))
+
+    def test_missing_executable_error_uses_structured_code(self) -> None:
+        plugin, api, _ = make_plugin()
+        plugin.executable_override = None
+        api.settings["argus_path"] = ""
+
+        async def failing(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError("executable_missing")
+
+        plugin.call_override = failing
+        response = run_query(plugin, "chrome")
+        self.assertEqual(response.results[0].title, api.tr("error.title.executable_missing"))
+        self.assertEqual(response.results[0].sub_title, api.tr("error.subtitle.executable_missing"))
+        self.assertIn(api.tr("error.executable_missing_message"), response.results[0].preview.preview_data)
+
+    def test_queries_localize_in_both_locales(self) -> None:
+        for locale in ("en_US", "zh_CN"):
+            with self.subTest(locale=locale):
+                plugin, api, _ = make_plugin(locale)
+                help_response = run_query(plugin, "", command="help")
+                self.assertEqual(help_response.results[0].title, "argus")
+                self.assertEqual(help_response.results[0].sub_title, api.tr("help.overview"))
+                self.assertEqual(help_response.results[0].actions[0].name, api.tr("action.try_it"))
+
+                overview = run_query(plugin, "")
+                self.assertEqual(overview.results[0].group, api.tr("group.system_overview"))
+                self.assertEqual(overview.results[0].tails, [])
+                memory = next(
+                    result
+                    for result in overview.results
+                    if result.title == api.tr("overview.memory.title", percent="50.0%")
+                )
+                self.assertEqual(memory.tails[0].text, api.tr("overview.memory.tail_cache", value="8.0G"))
+
+                search = run_query(plugin, "chrome")
+                result = search.results[0]
+                self.assertEqual(result.group, api.tr("group.search_results"))
+                self.assertIn(
+                    api.tr("process.preview.path", path=PROCESS_DETAIL["path"]),
+                    result.preview.preview_data,
+                )
+
+                services = run_query(plugin, "spool", command="services")
+                self.assertEqual(services.results[0].tails[0].text, api.tr("service.state.running"))
+
+                startup = run_query(plugin, "argus", command="startup")
+                self.assertEqual(startup.results[0].group, api.tr("group.startup"))
+
+                history = run_query(plugin, "yesterday", command="history")
+                self.assertEqual(history.results[0].group, api.tr("group.history"))
+
+
+FAKE_BRIDGE = """#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "argus", "version": "0.8.0"}}
+    elif msg["method"] == "tools/call":
+        name = msg["params"]["name"]
+        if name == "get_overview":
+            result = {"content": [{"type": "text", "text": json.dumps({"cpu": {"usagePercent": 12.5}})}], "isError": False}
+        else:
+            result = {"content": [{"type": "text", "text": "Argus is not running."}], "isError": True}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+class TestMcpClient(unittest.TestCase):
+    def test_stdio_round_trip_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = Path(tmp) / "fake-argus.py"
+            bridge.write_text(FAKE_BRIDGE, encoding="utf-8")
+
+            async def scenario() -> None:
+                # Windows cannot execute a shebang script directly, so run
+                # the fake bridge through the current Python interpreter.
+                client = ArgusMcpClient([sys.executable, str(bridge)])
+                try:
+                    answer = await client.call("get_overview", {})
+                    self.assertEqual(answer["cpu"]["usagePercent"], 12.5)
+                    with self.assertRaises(ArgusError) as raised:
+                        await client.call("list_processes", {})
+                    self.assertEqual(raised.exception.code, "query_rejected")
+                    self.assertEqual(raised.exception.raw_message, "Argus is not running.")
+                finally:
+                    await client.close()
+
+            asyncio.run(scenario())
+
+
+class TestI18n(unittest.TestCase):
+    KEY_PATTERN = re.compile(
+        r'"((?:action|error|terminate|toast|form|help|overview|process|pid|history|'
+        r'service|startup|resource|group|label|list|generic)\.[a-z0-9_]+(?:\.[a-z0-9_]+)*)"'
+    )
+
+    def test_catalogs_have_same_keys_and_non_empty_values(self) -> None:
+        en = load_translations("en_US")
+        zh = load_translations("zh_CN")
+        self.assertEqual(set(en), set(zh))
+        self.assertTrue(all(value.strip() for value in en.values()))
+        self.assertTrue(all(value.strip() for value in zh.values()))
+
+    def test_all_literal_keys_used_in_code_exist(self) -> None:
+        source = (_PROJECT_ROOT / "src" / "main.py").read_text(encoding="utf-8")
+        keys = set(self.KEY_PATTERN.findall(source))
+        self.assertTrue(keys)
+        for locale in ("en_US", "zh_CN"):
+            with self.subTest(locale=locale):
+                catalog = load_translations(locale)
+                missing = sorted(keys - set(catalog))
+                self.assertEqual(missing, [])
+
+    def test_catalog_templates_format_without_leftover_braces(self) -> None:
+        for locale in ("en_US", "zh_CN"):
+            with self.subTest(locale=locale):
+                plugin, _api, _ = make_plugin(locale)
+                responses = [
+                    ("", ""),
+                    ("chrome", ""),
+                    ("4242", "pid"),
+                    ("yesterday", "history"),
+                    ("2026-12-13 14:30", "history"),
+                    ("spool", "services"),
+                    ("argus", "startup"),
+                    ("", "help"),
+                ]
+                for search, command in responses:
+                    response = run_query(plugin, search, command)
+                    self.assertTrue(response.results)
+                    for result in response.results:
+                        for text in (result.title, result.sub_title, result.preview.preview_data):
+                            self.assertNotIn("{", text)
+                            self.assertNotIn("}", text)
+                        for action in result.actions:
+                            self.assertNotIn("{", action.name)
+                            self.assertNotIn("}", action.name)
 
 
 if __name__ == "__main__":

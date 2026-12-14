@@ -4,17 +4,164 @@
         "argus"
     ],
     "Name": "Argus",
-    "Description": "Query the running Argus Task Manager in Wox.",
+    "Description": "i18n:plugin_description",
     "Author": "dragonish",
-    "Version": "0.0.1",
-    "MinWoxVersion": "2.0.0",
+    "Version": "0.1.0",
+    "MinWoxVersion": "2.0.4",
     "Runtime": "python",
     "Website": "https://github.com/dragonish/Wox.Plugin.Argus",
     "Entry": "main.py",
     "Icon": "relative:images/app.svg",
     "SupportedOS": [
-        "Windows",
-        "Linux",
-        "Darwin"
-    ]
+        "Windows"
+    ],
+    "Commands": [
+        {
+            "Command": "cpu",
+            "Description": "i18n:command_cpu"
+        },
+        {
+            "Command": "mem",
+            "Description": "i18n:command_mem",
+            "Aliases": [
+                "memory"
+            ]
+        },
+        {
+            "Command": "gpu",
+            "Description": "i18n:command_gpu"
+        },
+        {
+            "Command": "disk",
+            "Description": "i18n:command_disk"
+        },
+        {
+            "Command": "net",
+            "Description": "i18n:command_net",
+            "Aliases": [
+                "network"
+            ]
+        },
+        {
+            "Command": "pid",
+            "Description": "i18n:command_pid"
+        },
+        {
+            "Command": "history",
+            "Description": "i18n:command_history"
+        },
+        {
+            "Command": "services",
+            "Description": "i18n:command_services",
+            "Aliases": [
+                "service"
+            ]
+        },
+        {
+            "Command": "startup",
+            "Description": "i18n:command_startup"
+        },
+        {
+            "Command": "help",
+            "Description": "i18n:command_help"
+        }
+    ],
+    "Features": [
+        {
+            "Name": "debounce",
+            "Params": {
+                "IntervalMs": 250
+            }
+        },
+        {
+            "Name": "ignoreAutoScore"
+        }
+    ],
+    "SettingDefinitions": [
+        {
+            "Type": "textbox",
+            "Value": {
+                "Key": "argus_path",
+                "Label": "i18n:setting_argus_path",
+                "DefaultValue": "",
+                "Tooltip": "i18n:setting_argus_path_tooltip",
+                "Style": {
+                    "Width": 420
+                }
+            },
+            "IsPlatformSpecific": true
+        },
+        {
+            "Type": "textbox",
+            "Value": {
+                "Key": "result_limit",
+                "Label": "i18n:setting_result_limit",
+                "DefaultValue": "15",
+                "Tooltip": "i18n:setting_result_limit_tooltip",
+                "Validators": [
+                    {
+                        "Type": "is_number",
+                        "Value": {
+                            "IsInteger": true,
+                            "IsFloat": false
+                        }
+                    }
+                ],
+                "Style": {
+                    "Width": 120
+                }
+            },
+            "IsPlatformSpecific": false
+        },
+        {
+            "Type": "checkbox",
+            "Value": {
+                "Key": "confirm_end_process",
+                "Label": "i18n:setting_confirm_end_process",
+                "DefaultValue": "true",
+                "Tooltip": "i18n:setting_confirm_end_process_tooltip"
+            },
+            "IsPlatformSpecific": false
+        }
+    ],
+    "I18n": {
+        "en_US": {
+            "plugin_description": "Query the Argus task manager: overview, processes, history, services and startup items",
+            "command_cpu": "Processes sorted by CPU usage",
+            "command_mem": "Processes sorted by memory usage",
+            "command_gpu": "Processes sorted by GPU usage",
+            "command_disk": "Processes sorted by disk activity",
+            "command_net": "Processes sorted by network activity",
+            "command_pid": "Process details by PID",
+            "command_history": "History: yesterday, today, 7d, 30d, a date or a moment",
+            "command_services": "Search Windows services",
+            "command_startup": "Search startup items",
+            "command_help": "Show usage",
+            "setting_argus_path": "Path to argus.exe",
+            "setting_argus_path_tooltip": "Leave empty to auto-detect common install locations and Scoop.",
+            "setting_result_limit": "Result limit",
+            "setting_result_limit_tooltip": "Maximum number of processes shown (1-50).",
+            "setting_confirm_end_process": "Confirm before ending a process",
+            "setting_confirm_end_process_tooltip": "Show a confirmation form before terminating a process."
+        },
+        "zh_CN": {
+            "plugin_description": "查询 Argus 任务管理器：系统概览、进程、历史记录、服务和启动项",
+            "command_cpu": "按 CPU 占用排序查看进程",
+            "command_mem": "按内存占用排序查看进程",
+            "command_gpu": "按 GPU 占用排序查看进程",
+            "command_disk": "按磁盘活动排序查看进程",
+            "command_net": "按网络活动排序查看进程",
+            "command_pid": "按进程 ID 查看进程详情",
+            "command_history": "历史记录：yesterday、today、7d、30d、日期或时刻",
+            "command_services": "搜索 Windows 服务",
+            "command_startup": "搜索启动项",
+            "command_help": "查看用法",
+            "setting_argus_path": "argus.exe 路径",
+            "setting_argus_path_tooltip": "留空则自动探测常见安装位置和 Scoop。",
+            "setting_result_limit": "结果数量上限",
+            "setting_result_limit_tooltip": "最多显示的进程数量（1-50）。",
+            "setting_confirm_end_process": "结束进程前确认",
+            "setting_confirm_end_process_tooltip": "结束进程前先显示确认表单。"
+        }
+    }
 }
