@@ -23,6 +23,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -273,6 +274,20 @@ def find_argus_executable(configured: str = "") -> str | None:
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=1)
+def _plugin_version() -> str:
+    base = Path(__file__).resolve().parent
+    for candidate in (base / "plugin.json", base.parent / "plugin.json"):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        version = data.get("Version") if isinstance(data, dict) else None
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    return "0.1.0"
+
+
 class ArgusMcpClient:
     """One persistent bridge process, requests serialized with a lock.
 
@@ -343,7 +358,7 @@ class ArgusMcpClient:
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "wox-plugin-argus", "version": "0.1.0"},
+                "clientInfo": {"name": "wox-plugin-argus", "version": _plugin_version()},
             },
         )
         await self._notify("notifications/initialized")
