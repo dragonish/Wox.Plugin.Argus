@@ -120,11 +120,11 @@ wheels = [
 
 [[package]]
 name = "wox-plugin"
-version = "0.0.103"
+version = "0.0.106"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/5d/c3/9c0ca8ee561cb76b476ff17c0c4baa65745cb461ec35042dc7d60eb689cd/wox_plugin-0.0.103.tar.gz", hash = "sha256:622b31426efaedf78df2130713c5f001c85f02cea947c0ba7af8ae0715912b58", size = 119827, upload-time = "2026-12-13T06:19:47.429Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5f/07/ae14cefb143da4d97168efddd7b053464b0cca8ce646db19be8106f7c686/wox_plugin-0.0.106.tar.gz", hash = "sha256:8064de36c15fc097eaf59aae8ac8f324a5d0cb8db4a702a53dc7b76c6e3d4e50", size = 121050, upload-time = "2026-12-16T07:34:05.906Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/f4/a80ac9422af8e35326a7a30742847ab9420a84d48adc7fe8b8992de0fb4c/wox_plugin-0.0.103-py3-none-any.whl", hash = "sha256:ea36a32730d22c69bede708993a51caaf5ff831c72872c9e32b0142061e6b0c3", size = 97424, upload-time = "2026-12-13T06:19:46.225Z" },
+    { url = "https://files.pythonhosted.org/packages/32/83/5826419ff223b2229f095b21d2bc6e8883b03f4f08ffb7288a1e1072cd29/wox_plugin-0.0.106-py3-none-any.whl", hash = "sha256:a3fb908015d47a3f9e734d3c6e76a8268d0e71e5ed42ee4b76307afc54751db1", size = 98557, upload-time = "2026-12-16T07:34:04.265Z" },
 ]
 
 [[package]]
@@ -145,6 +145,6 @@ dev = [
 requires-dist = [
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "ruff", marker = "extra == 'dev'" },
-    { name = "wox-plugin", specifier = "==0.0.103" },
+    { name = "wox-plugin", specifier = "==0.0.106" },
 ]
 provides-extras = ["dev"]
