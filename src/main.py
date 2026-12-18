@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -61,6 +62,8 @@ REQUEST_TIMEOUT_SECONDS = 4.0
 DETAIL_FETCH_LIMIT = 8
 LIST_PREVIEW_WIDTH_RATIO = 0.45
 DETAIL_PREVIEW_WIDTH_RATIO = 0.4
+WINDOW_TITLE_PREVIEW_COUNT = 5
+WINDOW_TITLE_PREVIEW_CHARS = 80
 
 SORT_COMMANDS = {
     "cpu": "cpu",
@@ -562,6 +565,39 @@ def path_is_openable(path: str) -> bool:
 
 def md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
+
+
+_BIDI_CONTROL_CHARS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_WHITESPACE_RUN = re.compile(r"\s+")
+_MD_INLINE_SPECIAL = re.compile(r"([\\`*_\[\]{}<>|~&])")
+
+
+def clean_window_titles(detail: dict[str, Any]) -> list[str]:
+    """Return display-safe taskbar window titles in Argus's front-to-back order."""
+    raw = detail.get("windows")
+    if not isinstance(raw, list):
+        return []
+    titles: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = _WHITESPACE_RUN.sub(" ", item)
+        text = "".join(char for char in text if char not in _BIDI_CONTROL_CHARS and unicodedata.category(char) != "Cc").strip()
+        if text:
+            titles.append(text)
+    return titles
+
+
+def md_escape_inline(text: str) -> str:
+    """Escape characters that can start inline Markdown or HTML constructs."""
+    return _MD_INLINE_SPECIAL.sub(r"\\\1", text)
+
+
+def truncate_window_title(title: str, limit: int = WINDOW_TITLE_PREVIEW_CHARS) -> str:
+    """Truncate before Markdown escaping so escapes never count toward the limit."""
+    if len(title) <= limit:
+        return title
+    return title[: limit - 1].rstrip() + "…"
 
 
 def icon(relative: str = PLUGIN_ICON) -> WoxImage:
@@ -1725,15 +1761,15 @@ class ArgusPlugin(Plugin):
                     names=names_text,
                 )
             )
-        windows = detail.get("windows") or []
+        windows = clean_window_titles(detail)
         if windows:
             window_separator = await tr.text("list.separator_semicolon")
-            lines.append(
-                await tr.text(
-                    "process.preview.windows",
-                    titles=window_separator.join(md_escape(str(title)) for title in windows),
-                )
-            )
+            shown_windows = windows[:WINDOW_TITLE_PREVIEW_COUNT]
+            window_text = window_separator.join(md_escape_inline(truncate_window_title(title)) for title in shown_windows)
+            remaining_windows = len(windows) - len(shown_windows)
+            if remaining_windows > 0:
+                window_text += await tr.text("process.preview.windows_more", count=remaining_windows)
+            lines.append(await tr.text("process.preview.windows", titles=window_text))
         lines.append(
             await tr.text(
                 "process.preview.runtime",

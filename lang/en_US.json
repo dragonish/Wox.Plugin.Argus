@@ -126,6 +126,7 @@
   "process.preview.children": "- Child processes: {count}{names}",
   "process.preview.children_names": " ({names})",
   "process.preview.windows": "- Windows: {titles}",
+  "process.preview.windows_more": " (+{count} more)",
   "process.preview.runtime": "- Threads {threads} · Handles {handles} · Started {started}",
   "process.preview.state": "- State: {states}",
   "process.state.elevated": "elevated",

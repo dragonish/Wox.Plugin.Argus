@@ -126,6 +126,7 @@
   "process.preview.children": "- 子进程：{count} 个{names}",
   "process.preview.children_names": "（{names}）",
   "process.preview.windows": "- 窗口：{titles}",
+  "process.preview.windows_more": "（另有 {count} 个）",
   "process.preview.runtime": "- 线程 {threads} · 句柄 {handles} · 启动于 {started}",
   "process.preview.state": "- 状态：{states}",
   "process.state.elevated": "管理员身份",

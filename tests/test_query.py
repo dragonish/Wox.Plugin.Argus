@@ -15,6 +15,7 @@ from src.main import (
     ArgusError,
     ArgusMcpClient,
     ArgusPlugin,
+    clean_window_titles,
     find_argus_executable,
     fmt_kibps,
     fmt_mib,
@@ -22,11 +23,13 @@ from src.main import (
     fmt_quantity,
     history_moment,
     history_range,
+    md_escape_inline,
     parse_group_argument,
     parse_history_argument,
     parse_query,
     parse_service_argument,
     parse_trend_argument,
+    truncate_window_title,
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -493,6 +496,36 @@ class TestParsing(unittest.TestCase):
         self.assertIsNone(find_argus_executable(r"C:\definitely\missing\argus.exe"))
 
 
+class TestWindowTitles(unittest.TestCase):
+    def test_clean_window_titles(self) -> None:
+        self.assertEqual(clean_window_titles({}), [])
+        self.assertEqual(clean_window_titles({"windows": None}), [])
+        self.assertEqual(clean_window_titles({"windows": "not a list"}), [])
+        self.assertEqual(clean_window_titles({"windows": {"title": "x"}}), [])
+        self.assertEqual(
+            clean_window_titles({"windows": ["One\tTab\r\nNext", 3, None, "  ", "Two"]}),
+            ["One Tab Next", "Two"],
+        )
+        self.assertEqual(clean_window_titles({"windows": ["A\u202eB\u2066C\u200fD"]}), ["ABCD"])
+        self.assertEqual(clean_window_titles({"windows": ["A\x00B"]}), ["AB"])
+        self.assertEqual(
+            clean_window_titles({"windows": ["Emoji 👨‍👩‍👧‍👦"]}),
+            ["Emoji 👨‍👩‍👧‍👦"],
+        )
+
+    def test_md_escape_inline(self) -> None:
+        source = "*bold* _u_ `code` [link](url) <b>x</b> a|b ~~del~~ &copy; {x}"
+        expected = r"\*bold\* \_u\_ \`code\` \[link\](url) \<b\>x\</b\> a\|b \~\~del\~\~ \&copy; \{x\}"
+        self.assertEqual(md_escape_inline(source), expected)
+
+    def test_truncate_window_title(self) -> None:
+        self.assertEqual(truncate_window_title("short", 10), "short")
+        truncated = truncate_window_title("A" * 100, 10)
+        self.assertEqual(truncated, "A" * 9 + "…")
+        self.assertEqual(len(truncated), 10)
+        self.assertEqual(truncate_window_title("abc   defghij", 6), "abc…")
+
+
 class TestQueries(unittest.TestCase):
     def test_overview(self) -> None:
         plugin, api, calls = make_plugin()
@@ -550,6 +583,71 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(actions["open_folder"], api.tr("action.open_containing_folder"))
         self.assertEqual(actions["end_process"], api.tr("action.end_process_ellipsis"))
         self.assertIn(api.tr("process.preview.parent", name="explorer.exe", pid=1000), result.preview.preview_data)
+
+    def test_window_titles_are_sanitized_and_limited(self) -> None:
+        plugin, api, _ = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        titles = [
+            "First\tTab\nTitle\n- injected",
+            "*Emphasis* [link](https://example.com) <b>html</b> a|b",
+            "\u202eSpoof\u2066",
+            "x" * 120,
+            "Fifth",
+            "Sixth",
+            "Seventh",
+        ]
+
+        async def window_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_process":
+                return {**PROCESS_DETAIL, "windows": titles}
+            return await base_call(tool, arguments)
+
+        plugin.call_override = window_call
+        response = run_query(plugin, "4242", command="pid")
+        preview = response.results[0].preview.preview_data
+        self.assertIn("First Tab Title - injected", preview)
+        self.assertNotIn("\n- injected", preview)
+        self.assertIn(r"\*Emphasis\*", preview)
+        self.assertIn(r"\[link\](https://example.com)", preview)
+        self.assertIn(r"\<b\>html\</b\>", preview)
+        self.assertIn(r"a\|b", preview)
+        self.assertIn("Spoof", preview)
+        self.assertNotIn("\u202e", preview)
+        self.assertNotIn("\u2066", preview)
+        self.assertIn("x" * 79 + "…", preview)
+        self.assertNotIn("x" * 80, preview)
+        self.assertIn("Fifth", preview)
+        self.assertNotIn("Sixth", preview)
+        self.assertNotIn("Seventh", preview)
+        self.assertIn(api.tr("process.preview.windows_more", count=2), preview)
+
+    def test_missing_or_invalid_windows_are_omitted(self) -> None:
+        plugin, api, _ = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        windows_prefix = api.tr("process.preview.windows", titles="").rstrip()
+        for detail in (
+            {key: value for key, value in PROCESS_DETAIL.items() if key != "windows"},
+            {**PROCESS_DETAIL, "windows": None},
+            {**PROCESS_DETAIL, "windows": "not a list"},
+            {**PROCESS_DETAIL, "windows": []},
+            {**PROCESS_DETAIL, "windows": [123, "   "]},
+        ):
+
+            async def custom_call(
+                tool: str,
+                arguments: dict[str, Any],
+                detail: dict[str, Any] = detail,
+            ) -> dict[str, Any]:
+                if tool == "get_process":
+                    return detail
+                return await base_call(tool, arguments)
+
+            plugin.call_override = custom_call
+            response = run_query(plugin, "4242", command="pid")
+            preview = response.results[0].preview.preview_data
+            self.assertNotIn(windows_prefix, preview)
 
     def test_process_tail_profiles(self) -> None:
         plugin, api, _ = make_plugin()
