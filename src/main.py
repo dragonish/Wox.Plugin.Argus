@@ -1672,8 +1672,17 @@ class ArgusPlugin(Plugin):
         actions.append(self._copy_action("copy_pid", await tr.text("action.copy_pid"), str(pid)))
         if path:
             actions.append(self._copy_action("copy_path", await tr.text("action.copy_path"), path))
-            if path_is_openable(path):
-                actions.append(await self._open_folder_action(tr, path))
+        window_titles = clean_window_titles(detail) if detail else []
+        if window_titles:
+            actions.append(
+                self._copy_action(
+                    "copy_window_titles",
+                    await tr.text("action.copy_window_titles"),
+                    "\n".join(window_titles),
+                )
+            )
+        if path and path_is_openable(path):
+            actions.append(await self._open_folder_action(tr, path))
         if pid > 4:  # never offer to end System / idle pseudo-processes
             actions.append(
                 await self._end_process_action(

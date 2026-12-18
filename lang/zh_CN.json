@@ -10,6 +10,7 @@
   "action.view_host_process": "查看宿主进程",
   "action.copy_startup_name": "复制启动项名称",
   "action.copy_program_name": "复制程序名",
+  "action.copy_window_titles": "复制窗口标题",
   "action.view_help": "查看用法",
   "action.try_it": "试一试",
   "action.view_yesterday_history": "查看昨天历史占用",

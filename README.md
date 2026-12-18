@@ -35,7 +35,7 @@ Type `argus` in Wox, followed by an optional command or process name. Run `argus
 | `argus startup [name]` | Search startup items, optionally filtering by name. |
 | `argus help` | Show usage and examples. |
 
-Depending on the selected result, available actions include opening Argus, viewing process details, sorting by another resource, viewing usage history, copying a PID or program path, and ending a process. Ending a process requires confirmation by default.
+Depending on the selected result, available actions include opening Argus, viewing process details, sorting by another resource, viewing usage history, copying a PID, program path or window titles, and ending a process. Ending a process requires confirmation by default.
 
 ## Settings
 

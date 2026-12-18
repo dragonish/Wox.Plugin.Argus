@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from wox_plugin import Context, Query, QueryEnv, QueryType, Selection
+from wox_plugin import ActionContext, Context, Query, QueryEnv, QueryType, Selection
 
 from src.main import (
     ArgusError,
@@ -546,6 +546,7 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(memory_result.tails[0].tooltip, api.tr("overview.memory.tail_cache", value="8.0 GiB"))
         top_process = next(result for result in response.results if result.title == "chrome.exe")
         self.assertTrue(top_process.preview.default_hidden)
+        self.assertNotIn("copy_window_titles", {action.id for action in top_process.actions})
         self.assertEqual(
             [item.text for item in top_process.tails],
             [
@@ -580,6 +581,7 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(actions["details"], api.tr("action.view_details"))
         self.assertEqual(actions["copy_pid"], api.tr("action.copy_pid"))
         self.assertEqual(actions["copy_path"], api.tr("action.copy_path"))
+        self.assertEqual(actions["copy_window_titles"], api.tr("action.copy_window_titles"))
         self.assertEqual(actions["open_folder"], api.tr("action.open_containing_folder"))
         self.assertEqual(actions["end_process"], api.tr("action.end_process_ellipsis"))
         self.assertIn(api.tr("process.preview.parent", name="explorer.exe", pid=1000), result.preview.preview_data)
@@ -621,6 +623,27 @@ class TestQueries(unittest.TestCase):
         self.assertNotIn("Sixth", preview)
         self.assertNotIn("Seventh", preview)
         self.assertIn(api.tr("process.preview.windows_more", count=2), preview)
+        result = response.results[0]
+        copy_action = next(action for action in result.actions if action.id == "copy_window_titles")
+        self.assertEqual(copy_action.name, api.tr("action.copy_window_titles"))
+        assert copy_action.action is not None
+        asyncio.run(copy_action.action(Context.new(), ActionContext()))
+        self.assertEqual(
+            api.copied,
+            [
+                "\n".join(
+                    [
+                        "First Tab Title - injected",
+                        "*Emphasis* [link](https://example.com) <b>html</b> a|b",
+                        "Spoof",
+                        "x" * 120,
+                        "Fifth",
+                        "Sixth",
+                        "Seventh",
+                    ]
+                )
+            ],
+        )
 
     def test_missing_or_invalid_windows_are_omitted(self) -> None:
         plugin, api, _ = make_plugin()
@@ -646,8 +669,9 @@ class TestQueries(unittest.TestCase):
 
             plugin.call_override = custom_call
             response = run_query(plugin, "4242", command="pid")
-            preview = response.results[0].preview.preview_data
-            self.assertNotIn(windows_prefix, preview)
+            result = response.results[0]
+            self.assertNotIn(windows_prefix, result.preview.preview_data)
+            self.assertNotIn("copy_window_titles", {action.id for action in result.actions})
 
     def test_process_tail_profiles(self) -> None:
         plugin, api, _ = make_plugin()

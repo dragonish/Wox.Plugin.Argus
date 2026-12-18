@@ -10,6 +10,7 @@
   "action.view_host_process": "View host process",
   "action.copy_startup_name": "Copy startup item name",
   "action.copy_program_name": "Copy program name",
+  "action.copy_window_titles": "Copy window titles",
   "action.view_help": "Show usage",
   "action.try_it": "Try it",
   "action.view_yesterday_history": "View yesterday's usage history",
