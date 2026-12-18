@@ -1,6 +1,6 @@
 ---
 name: wox-plugin-creator
-description: Create, scaffold, implement, design logos for, and package Wox plugins (wasm [Rust, default recommended], nodejs, python, singlefile-python, singlefile-nodejs). Use for plugin metadata, settings, i18n, APIs, refinements, hotkeys, structured queries, cross-plugin result actions, Plugin Tools, permissions, lifecycle, and local packaging. For official store submission or listing checks, prefer wox-plugin-submit2store.
+description: Create, scaffold, implement, design logos for, and package Wox plugins (wasm [Rust, default recommended], nodejs, python, singlefile-python, singlefile-nodejs). Use for plugin metadata, settings, i18n, APIs, refinements, hotkeys, structured queries, cross-plugin result actions, homepage widgets, Plugin Tools, permissions, lifecycle, and local packaging. For official store submission or listing checks, prefer wox-plugin-submit2store.
 ---
 
 # Wox Plugin Creator
@@ -90,6 +90,8 @@ When using Node.js or Python and the user does not specify which one, detect thi
 
 ## Workflow
 
+When designing a new plugin, ask what the user would want to see on the homepage before typing a query. If the plugin already provides useful current state, favorites, or controls for an ongoing activity, implement a homepage widget alongside its query flow. Weather for a saved city and the currently playing track are good fits. A one-shot text formatter that needs fresh input can stay query-only. Follow the user's explicit scope. [Homepage widget guide](references/homepage_widgets.md)
+
 ### 1) Scaffold plugin files
 
 - Use `scripts/scaffold_wox_plugin.py` for `nodejs`, `python`, `singlefile`, `singlefile-python`, or `singlefile-nodejs`.
@@ -158,7 +160,10 @@ Plugin settings are cloud-synced. Each settings write becomes a sync record and 
     - Install an existing `.wox` package: `python3 scripts/install_wox_plugin.py ./my-plugin.wox`
     - Package a staged build directory (e.g. `dist/`) and install immediately: `python3 scripts/install_wox_plugin.py --dir ./dist --output ./my-plugin.wox`
     - Package only (without installing): `python3 scripts/install_wox_plugin.py --dir ./dist --output ./my-plugin.wox --package-only`
-  - How it works: the script reads `~/.wox/wox.lock` and `~/.wox/wox.control.token` and calls Wox's authenticated local install endpoint to atomically replace and hot-reload the plugin (no Wox restart needed). Reinstalling an existing WASM plugin with unchanged permissions completes silently; first-time installs with permissions or newly added permissions open Wox's permission review dialog. On older Wox releases without the endpoint, it automatically falls back to opening Wox's local installer (`wox://install?path=...`), where pressing Enter completes installation.
+  - For direct installation enable **Settings → General → Developer → Local HTTP API**. Run the script without a port argument, even for custom ports. On each install it reads the active port from `~/.wox/wox.control.port` and the token from `~/.wox/wox.control.token`, then calls `POST /api/v1/plugins/install` on `127.0.0.1`. An explicit `--port` overrides `WOX_API_PORT`, which overrides discovery.
+  - Default mode falls back to the interactive Wox installer (`wox://install?path=...`) when the API is unavailable or WASM permissions need review. Authentication failures stop the install. Use `--mode direct` for unattended runs or `--mode ui` for interactive installation.
+  - To target the **exact running Wox instance** (including local dev builds such as `./__debug_bin_wox` or custom `--wox-data-dir` / `WOX_TEST_DATA_DIR` instances), UI mode first forwards `wox://install?path=...` over Wox's single-instance local IPC endpoint for that data directory and falls back to the OS protocol handler (`open` / `xdg-open` / `os.startfile`) only when no running instance is listening there. Never invoke raw OS `open wox://install?...` against a dev build—the OS URL handler may launch a different installed app bundle (e.g. `/Applications/Wox.app`) instead of the running dev binary. Always use `install_wox_plugin.py` (passing `--wox-data-dir` if non-default), or pass the `.wox` path directly to the exact running Wox executable.
+  - When the installer opens, tell the user to confirm the pending installation in Wox. If multiple plugins require interactive permission review, open them **one at a time** and wait for the user to confirm each one before triggering the next so Wox's confirmation UI is not overwritten. If the script prints an automatic installation tip (`autoInstallHint` in `--json`), mention **once per development session** in the user's language that enabling **Settings → General → Developer → Local HTTP API** lets the AI install subsequent builds automatically. If already enabled, check that Wox is running and that no stale port override is set. Keep manual installation available and never ask the user to paste the token. Skip this tip for permission reviews and explicit `--mode ui` installs.
   - **Never** manually copy files into `~/.wox/wox-user/plugins/<id>@<version>/`. A running Wox instance does not watch or hot-reload that directory, and manual copies bypass manifest validation, atomic rollback, and permission review.
 - For SDK plugins cloned from templates, run `make package` inside the template repo (or use `scripts/install_wox_plugin.py --dir dist` on Windows).
 - Single-file SDK plugins embed JSON metadata in the file header. Keep `MinWoxVersion` as `"2.4.2"`.
