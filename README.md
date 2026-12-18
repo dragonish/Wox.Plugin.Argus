@@ -1,6 +1,6 @@
 # Argus
 
-[Argus](https://argustask.com/) is a [Wox](https://www.woxlauncher.com/) plugin that brings the Argus task manager into your launcher. It lets you view a system overview, search and sort processes, inspect process details, review usage history and trends, and search Windows services and startup items.
+Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus task manager](https://argustask.com/) into your launcher. It lets you view a system overview, search and sort processes, inspect process details, review usage history and trends, and search Windows services and startup items.
 
 ![Argus plugin in Wox showing the argus help command](screenshot.jpg)
 
