@@ -9,6 +9,7 @@
 - Windows
 - Wox 2.0.4 or later
 - Argus task manager installed and running (keeping it in the system tray is enough)
+- Argus v0.9.0 or later is recommended: window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without window titles
 - **Allow AI client access** enabled in the Argus settings
 - If `argus.exe` is not detected automatically, set its path in the plugin settings
 

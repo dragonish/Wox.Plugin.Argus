@@ -498,6 +498,7 @@ class TestParsing(unittest.TestCase):
 
 class TestWindowTitles(unittest.TestCase):
     def test_clean_window_titles(self) -> None:
+        self.assertEqual(clean_window_titles(None), [])
         self.assertEqual(clean_window_titles({}), [])
         self.assertEqual(clean_window_titles({"windows": None}), [])
         self.assertEqual(clean_window_titles({"windows": "not a list"}), [])
@@ -505,6 +506,10 @@ class TestWindowTitles(unittest.TestCase):
         self.assertEqual(
             clean_window_titles({"windows": ["One\tTab\r\nNext", 3, None, "  ", "Two"]}),
             ["One Tab Next", "Two"],
+        )
+        self.assertEqual(
+            clean_window_titles({"windows": ["Valid", {"title": "bad"}, True, ["nested"]]}),
+            ["Valid"],
         )
         self.assertEqual(clean_window_titles({"windows": ["A\u202eB\u2066C\u200fD"]}), ["ABCD"])
         self.assertEqual(clean_window_titles({"windows": ["A\x00B"]}), ["AB"])
@@ -671,7 +676,12 @@ class TestQueries(unittest.TestCase):
             response = run_query(plugin, "4242", command="pid")
             result = response.results[0]
             self.assertNotIn(windows_prefix, result.preview.preview_data)
-            self.assertNotIn("copy_window_titles", {action.id for action in result.actions})
+            self.assertIn(PROCESS_DETAIL["path"], result.preview.preview_data)
+            self.assertIn(api.tr("process.preview.parent", name="explorer.exe", pid=1000), result.preview.preview_data)
+            action_ids = {action.id for action in result.actions}
+            self.assertNotIn("copy_window_titles", action_ids)
+            self.assertIn("copy_pid", action_ids)
+            self.assertIn("copy_path", action_ids)
 
     def test_process_tail_profiles(self) -> None:
         plugin, api, _ = make_plugin()

@@ -572,9 +572,9 @@ _WHITESPACE_RUN = re.compile(r"\s+")
 _MD_INLINE_SPECIAL = re.compile(r"([\\`*_\[\]{}<>|~&])")
 
 
-def clean_window_titles(detail: dict[str, Any]) -> list[str]:
+def clean_window_titles(detail: dict[str, Any] | None) -> list[str]:
     """Return display-safe taskbar window titles in Argus's front-to-back order."""
-    raw = detail.get("windows")
+    raw = detail.get("windows") if isinstance(detail, dict) else None
     if not isinstance(raw, list):
         return []
     titles: list[str] = []
