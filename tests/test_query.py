@@ -23,6 +23,7 @@ from src.main import (
     fmt_quantity,
     history_moment,
     history_range,
+    iso_to_millis,
     md_escape_inline,
     parse_group_argument,
     parse_history_argument,
@@ -1048,10 +1049,250 @@ class TestMcpClient(unittest.TestCase):
             asyncio.run(scenario())
 
 
+class TestWidgets(unittest.TestCase):
+    def _snapshots(self, plugin: ArgusPlugin, instances: list[dict[str, Any]]) -> dict[str, Any]:
+        return asyncio.run(
+            plugin.get_widget_snapshots(Context.new(), {"Reason": "open", "Instances": instances})  # type: ignore[arg-type]
+        )
+
+    def _action(self, plugin: ArgusPlugin, action_id: str, widget_id: str = "argus-overview") -> dict[str, Any]:
+        return asyncio.run(
+            plugin.run_widget_action(
+                Context.new(),
+                {"InstanceId": "i1", "WidgetId": widget_id, "Settings": {}, "ActionId": action_id},  # type: ignore[arg-type]
+            )
+        )
+
+    def test_manifest_widgets(self) -> None:
+        manifest = json.loads((_PROJECT_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["MinWoxVersion"], "2.5.3")
+        widgets = {widget["Id"]: widget for widget in manifest["Widgets"]}
+        self.assertEqual(
+            set(widgets),
+            {"argus-overview", "argus-stats", "argus-top-processes", "argus-history"},
+        )
+        expected_templates = {
+            "argus-overview": "gauges",
+            "argus-stats": "stats",
+            "argus-top-processes": "list",
+            "argus-history": "charts",
+        }
+        for widget_id, template in expected_templates.items():
+            widget = widgets[widget_id]
+            self.assertEqual(widget["Template"], template)
+            self.assertGreaterEqual(int(widget.get("RefreshIntervalSeconds") or 0), 10)
+            self.assertTrue(widget["Name"].startswith("i18n:"))
+            self.assertTrue(widget["Title"].startswith("i18n:"))
+        self.assertEqual(
+            [setting["Value"]["Key"] for setting in widgets["argus-top-processes"]["SettingDefinitions"]],
+            ["sortBy", "limit"],
+        )
+        self.assertEqual(
+            [setting["Value"]["Key"] for setting in widgets["argus-history"]["SettingDefinitions"]],
+            ["range", "metric"],
+        )
+        en = manifest["I18n"]["en_US"]
+        zh = manifest["I18n"]["zh_CN"]
+        self.assertEqual(set(en), set(zh))
+
+        def i18n_values(node: Any) -> list[str]:
+            if isinstance(node, str):
+                return [node[len("i18n:") :]] if node.startswith("i18n:") else []
+            if isinstance(node, dict):
+                return [key for value in node.values() for key in i18n_values(value)]
+            if isinstance(node, list):
+                return [key for value in node for key in i18n_values(value)]
+            return []
+
+        for key in i18n_values(manifest["Widgets"]):
+            self.assertIn(key, en)
+            self.assertIn(key, zh)
+
+    def test_overview_and_stats_snapshots(self) -> None:
+        plugin, api, _calls = make_plugin()
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}, "Width": 6},
+                {"InstanceId": "wide", "WidgetId": "argus-stats", "Settings": {}, "Width": 6},
+                {"InstanceId": "narrow", "WidgetId": "argus-stats", "Settings": {}, "Width": 3},
+                {"InstanceId": "missing", "WidgetId": "argus-nope", "Settings": {}},
+            ],
+        )
+        snapshots = result["Snapshots"]
+        self.assertEqual([snapshot["InstanceId"] for snapshot in snapshots], ["ov", "wide", "narrow", "missing"])
+
+        overview = snapshots[0]
+        self.assertEqual(overview["Title"], api.tr("widget.overview.title"))
+        self.assertEqual([gauge["Id"] for gauge in overview["Gauges"]], ["cpu", "memory", "gpu_0"])
+        cpu_gauge = overview["Gauges"][0]
+        self.assertEqual(cpu_gauge["Value"], "23.4")
+        self.assertEqual(cpu_gauge["Unit"], "%")
+        self.assertAlmostEqual(cpu_gauge["Fraction"], 0.234)
+        self.assertEqual(overview["Gauges"][1]["Fraction"], 0.5)
+        self.assertTrue(all(0.0 <= gauge["Fraction"] <= 1.0 for gauge in overview["Gauges"]))
+        overview_action_ids = {action["Id"] for action in overview["Actions"]}
+        self.assertTrue(set(overview["CardActionIds"]).issubset(overview_action_ids))
+        self.assertIn("open_argus", overview_action_ids)
+        self.assertIn("open_query:argus", overview_action_ids)
+
+        wide = snapshots[1]
+        wide_ids = [metric["Id"] for metric in wide["Stats"]]
+        self.assertEqual(wide_ids, ["cpu", "cpu_temp", "cpu_power", "memory", "gpu", "disk", "network", "processes"])
+        wide_actions = {action["Id"] for action in wide["Actions"]}
+        for metric in wide["Stats"]:
+            for action_id in metric.get("ActionIds") or []:
+                self.assertIn(action_id, wide_actions)
+        self.assertTrue(set(wide["CardActionIds"]).issubset(wide_actions))
+
+        narrow = snapshots[2]
+        self.assertEqual([metric["Id"] for metric in narrow["Stats"]], ["cpu", "memory", "gpu", "disk", "network"])
+
+        missing = snapshots[3]
+        self.assertIn("Error", missing)
+        self.assertEqual(missing["Title"], api.tr("widget.unknown"))
+
+    def test_processes_snapshot_settings(self) -> None:
+        plugin, api, calls = make_plugin()
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "cpu", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "cpu", "limit": "5"}},
+                {"InstanceId": "mem", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "mem", "limit": "9"}},
+                {"InstanceId": "bad", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "bogus", "limit": "nope"}},
+                {"InstanceId": "clamped", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "gpu", "limit": "50"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        process_calls = [arguments for tool, arguments in calls if tool == "list_processes"]
+        # The "bad" instance falls back to the same (cpu, 5) inputs as "cpu" and reuses its cache.
+        self.assertEqual(
+            process_calls,
+            [
+                {"sortBy": "cpu", "limit": 5},
+                {"sortBy": "memory", "limit": 9},
+                {"sortBy": "gpu", "limit": 10},
+            ],
+        )
+        cpu_snapshot = snapshots["cpu"]
+        self.assertEqual(cpu_snapshot["ListLayout"], "rows")
+        self.assertEqual(cpu_snapshot["TitleAccessory"], [{"Text": api.tr("resource.cpu")}])
+        item = cpu_snapshot["Items"][0]
+        self.assertEqual(item["Id"], "4242")
+        self.assertEqual(item["Title"], "chrome.exe")
+        self.assertEqual(item["Accessory"], "18.2%")
+        self.assertEqual(item["ActionId"], "open_query:argus pid 4242")
+        action_ids = {action["Id"] for action in cpu_snapshot["Actions"]}
+        self.assertIn(item["ActionId"], action_ids)
+        self.assertIn("open_query:argus cpu", action_ids)
+        self.assertTrue(set(cpu_snapshot["CardActionIds"]).issubset(action_ids))
+        self.assertEqual(snapshots["mem"]["Items"][0]["Accessory"], "1.5G")
+        self.assertEqual(snapshots["mem"]["Items"][0]["ActionId"], "open_query:argus pid 4242")
+        self.assertIn("open_query:argus mem", {action["Id"] for action in snapshots["mem"]["Actions"]})
+        self.assertEqual(snapshots["bad"]["TitleAccessory"], [{"Text": api.tr("resource.cpu")}])
+
+    def test_history_snapshot(self) -> None:
+        plugin, api, calls = make_plugin()
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "cpu", "WidgetId": "argus-history", "Settings": {}},
+                {"InstanceId": "disk", "WidgetId": "argus-history", "Settings": {"range": "7d", "metric": "disk"}},
+                {"InstanceId": "bad", "WidgetId": "argus-history", "Settings": {"range": "1y", "metric": "bogus"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        cpu_snapshot = snapshots["cpu"]
+        self.assertEqual(len(cpu_snapshot["Charts"]), 1)
+        chart = cpu_snapshot["Charts"][0]
+        self.assertEqual(chart["type"], "line-chart")
+        self.assertIn("CPU", chart["Title"])
+        points = chart["Series"]["Points"]
+        self.assertEqual(len(points), 3)
+        self.assertEqual(points[0]["Time"], iso_to_millis("2026-12-14T00:00:00+08:00"))
+        self.assertEqual(points[0]["Value"], 7.2)
+        self.assertEqual(chart["Series"]["Min"], 0.0)
+        self.assertEqual(chart["Series"]["Max"], 100.0)
+        self.assertEqual(cpu_snapshot["TitleAccessory"], [{"Text": api.tr("history.range.24h")}, {"Text": api.tr("resource.cpu")}])
+        cpu_actions = {action["Id"] for action in cpu_snapshot["Actions"]}
+        self.assertIn("open_query:argus trend 24h cpu", cpu_actions)
+        self.assertTrue(set(cpu_snapshot["CardActionIds"]).issubset(cpu_actions))
+
+        disk_snapshot = snapshots["disk"]
+        self.assertEqual([chart["Id"] for chart in disk_snapshot["Charts"]], ["chart-diskRead", "chart-diskWrite"])
+        self.assertNotIn("Min", disk_snapshot["Charts"][0]["Series"])
+        series_calls = [arguments for tool, arguments in calls if tool == "get_history_series"]
+        self.assertEqual(series_calls[-1]["keys"], ["diskRead", "diskWrite"])
+        self.assertIn("open_query:argus trend 7d disk", {action["Id"] for action in disk_snapshot["Actions"]})
+
+        bad_snapshot = snapshots["bad"]
+        self.assertEqual(bad_snapshot["TitleAccessory"], [{"Text": api.tr("history.range.24h")}, {"Text": api.tr("resource.cpu")}])
+        self.assertIn("open_query:argus trend 24h cpu", {action["Id"] for action in bad_snapshot["Actions"]})
+
+    def test_history_snapshot_empty_state(self) -> None:
+        plugin, api, _calls = make_plugin()
+
+        async def empty_metrics(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "list_history_metrics":
+                return {"metrics": []}
+            raise AssertionError(f"unexpected tool {tool}")
+
+        plugin.call_override = empty_metrics
+        result = self._snapshots(plugin, [{"InstanceId": "h", "WidgetId": "argus-history", "Settings": {"metric": "battery"}}])
+        snapshot = result["Snapshots"][0]
+        self.assertEqual(snapshot["Charts"], [])
+        self.assertEqual(snapshot["EmptyState"]["Title"], api.tr("widget.history.empty_title"))
+        self.assertIn("open_query:argus trend 24h battery", {action["Id"] for action in snapshot["Actions"]})
+
+    def test_error_snapshot_and_actions(self) -> None:
+        plugin, api, _calls = make_plugin()
+
+        async def failing_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError("timeout")
+
+        plugin.call_override = failing_call
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {"InstanceId": "tp", "WidgetId": "argus-top-processes", "Settings": {}},
+                {"InstanceId": "hi", "WidgetId": "argus-history", "Settings": {}},
+            ],
+        )
+        for snapshot in result["Snapshots"]:
+            self.assertEqual(snapshot["Error"], api.tr("error.timeout"))
+            self.assertIn("open_argus", {action["Id"] for action in snapshot["Actions"]})
+            self.assertEqual(snapshot["CardActionIds"], ["open_argus"])
+
+        action = self._action(plugin, "open_query:argus cpu", "argus-stats")
+        self.assertTrue(action["Success"])
+        self.assertEqual(api.changed_queries, ["argus cpu"])
+        self.assertFalse(self._action(plugin, "nope")["Success"])
+        self.assertFalse(self._action(plugin, "open_query:")["Success"])
+
+    def test_widget_i18n_keys(self) -> None:
+        plugin, _api, _calls = make_plugin("zh_CN")
+        instances = [
+            {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+            {"InstanceId": "st", "WidgetId": "argus-stats", "Settings": {}},
+            {"InstanceId": "tp", "WidgetId": "argus-top-processes", "Settings": {}},
+            {"InstanceId": "hi", "WidgetId": "argus-history", "Settings": {}},
+        ]
+        result = self._snapshots(plugin, instances)
+        catalogs = {locale: load_translations(locale) for locale in ("en_US", "zh_CN")}
+        for snapshot in result["Snapshots"]:
+            for action in snapshot["Actions"]:
+                self.assertTrue(action["Title"].startswith("i18n:"))
+                key = action["Title"][len("i18n:") :]
+                for locale, catalog in catalogs.items():
+                    with self.subTest(locale=locale, key=key):
+                        self.assertIn(key, catalog)
+
+
 class TestI18n(unittest.TestCase):
     KEY_PATTERN = re.compile(
         r'"((?:action|error|terminate|toast|form|help|overview|process|pid|history|'
-        r'service|startup|resource|group|label|list|generic)\.[a-z0-9_]+(?:\.[a-z0-9_]+)*)"'
+        r'service|startup|resource|group|label|list|generic|widget)\.[a-z0-9_]+(?:\.[a-z0-9_]+)*)"'
     )
 
     def test_catalogs_have_same_keys_and_non_empty_values(self) -> None:

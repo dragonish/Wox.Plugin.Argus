@@ -35,6 +35,8 @@ from wox_plugin import (
     CopyParams,
     CopyType,
     FormActionContext,
+    GetWidgetSnapshotsOption,
+    GetWidgetSnapshotsResult,
     LogLevel,
     Plugin,
     PluginInitParams,
@@ -49,7 +51,16 @@ from wox_plugin import (
     ResultTail,
     ResultTailTextCategory,
     ResultTailType,
+    RunWidgetActionOption,
+    RunWidgetActionResult,
     ShowToastMsgOption,
+    WidgetAction,
+    WidgetChart,
+    WidgetItem,
+    WidgetLineSeries,
+    WidgetMetric,
+    WidgetSnapshot,
+    WidgetTimedPoint,
     WoxImage,
     WoxImageType,
     WoxPreview,
@@ -171,6 +182,29 @@ MOMENT_SYSTEM_UNITS = {
     "netReceive": "bytesPerSecond",
     "netSend": "bytesPerSecond",
 }
+
+WIDGET_OVERVIEW_ID = "argus-overview"
+WIDGET_STATS_ID = "argus-stats"
+WIDGET_PROCESSES_ID = "argus-top-processes"
+WIDGET_HISTORY_ID = "argus-history"
+
+WIDGET_TITLE_KEYS = {
+    WIDGET_OVERVIEW_ID: "widget.overview.title",
+    WIDGET_STATS_ID: "widget.stats.title",
+    WIDGET_PROCESSES_ID: "widget.top_processes.title",
+    WIDGET_HISTORY_ID: "widget.history.title",
+}
+WIDGET_PROCESS_SORTS = {
+    "cpu": ("cpu", "cpu"),
+    "mem": ("memory", "mem"),
+    "memory": ("memory", "mem"),
+    "gpu": ("gpu", "gpu"),
+    "disk": ("disk", "disk"),
+    "net": ("network", "net"),
+    "network": ("network", "net"),
+}
+WIDGET_HISTORY_RANGES = ("1h", "24h", "7d", "30d")
+WIDGET_STATS_CORE_IDS = ("cpu", "memory", "gpu", "disk", "network")
 
 ERROR_MESSAGE_KEYS = {
     "connection_lost": "error.connection_lost",
@@ -444,6 +478,22 @@ def fmt_percent(value: Any) -> str:
     return "—" if number is None else f"{number:.1f}%"
 
 
+def fmt_percent_value(value: Any) -> str:
+    number = _num(value)
+    return "—" if number is None else f"{number:.1f}"
+
+
+def fraction(value: Any) -> float:
+    number = _num(value)
+    if number is None:
+        return 0.0
+    return max(0.0, min(1.0, number / 100.0))
+
+
+def widget_query_id(query: str) -> str:
+    return f"open_query:{query}"
+
+
 def fmt_mib(value: Any) -> str:
     number = _num(value)
     if number is None:
@@ -540,6 +590,19 @@ def fmt_iso_time(text: Any, *, with_date: bool = True) -> str:
     except ValueError:
         return raw
     return f"{parsed:%m-%d %H:%M}" if with_date else f"{parsed:%H:%M}"
+
+
+def iso_to_millis(value: Any) -> int | None:
+    raw = str(value or "")
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return int(parsed.timestamp() * 1000)
 
 
 def fmt_duration_seconds(seconds: Any) -> tuple[str, float]:
@@ -947,6 +1010,557 @@ class ArgusPlugin(Plugin):
             if key:
                 metrics[key] = metric
         return metrics
+
+    # -- homepage widgets ----------------------------------------------------
+
+    def _widget_action(self, action_id: str, title_key: str) -> WidgetAction:
+        return {"Id": action_id, "Title": f"i18n:{title_key}"}
+
+    def _widget_query_action(self, query: str) -> WidgetAction:
+        action_id = widget_query_id(query)
+        if query == "argus":
+            return self._widget_action(action_id, "widget.action.open_overview")
+        if query.startswith("argus pid "):
+            return self._widget_action(action_id, "action.view_details")
+        if query.startswith("argus trend "):
+            return self._widget_action(action_id, "widget.action.open_trend")
+        return self._widget_action(action_id, "widget.action.open_sorted")
+
+    async def _widget_open_argus_action(self, ctx: Context) -> WidgetAction | None:
+        try:
+            await self._executable(ctx)
+        except ArgusError:
+            return None
+        return self._widget_action("open_argus", "action.open_argus")
+
+    async def _widget_failure_snapshot(
+        self,
+        ctx: Context,
+        tr: Translator,
+        instance_id: str,
+        widget_id: str,
+        err: ArgusError,
+    ) -> WidgetSnapshot:
+        actions: list[WidgetAction] = []
+        open_action = await self._widget_open_argus_action(ctx)
+        if open_action is not None:
+            actions.append(open_action)
+        title_key = WIDGET_TITLE_KEYS.get(widget_id, "widget.unknown")
+        return {
+            "InstanceId": instance_id,
+            "Title": await tr.text(title_key),
+            "TitleIcon": "relative:images/app.svg",
+            "Error": await self._error_message(tr, err),
+            "Actions": actions,
+            "CardActionIds": [action["Id"] for action in actions],
+            "UpdatedAtMs": int(time.time() * 1000),
+        }
+
+    async def _widget_overview_snapshot(self, ctx: Context, tr: Translator, instance_id: str) -> WidgetSnapshot:
+        overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
+        gauges: list[WidgetMetric] = []
+
+        cpu = overview.get("cpu") or {}
+        cpu_usage = _num(cpu.get("usagePercent"))
+        cpu_details: list[str] = []
+        if cpu.get("packageCelsius") is not None:
+            cpu_details.append(fmt_quantity(cpu.get("packageCelsius"), "celsius"))
+        if cpu.get("clockMHz"):
+            cpu_details.append(fmt_quantity(cpu.get("clockMHz"), "megahertz"))
+        gauges.append(
+            {
+                "Id": "cpu",
+                "Label": await tr.text("resource.cpu"),
+                "Value": fmt_percent_value(cpu_usage),
+                "Unit": "%",
+                "Fraction": fraction(cpu_usage),
+                "Subtitle": " · ".join(cpu_details) or str(cpu.get("name") or ""),
+                "Tooltip": f"{cpu.get('name') or 'CPU'} · {fmt_percent(cpu_usage)}",
+            }
+        )
+
+        memory = overview.get("memory") or {}
+        memory_usage = _num(memory.get("usedPercent"))
+        gauges.append(
+            {
+                "Id": "memory",
+                "Label": await tr.text("resource.memory"),
+                "Value": fmt_percent_value(memory_usage),
+                "Unit": "%",
+                "Fraction": fraction(memory_usage),
+                "Subtitle": f"{fmt_mib(memory.get('usedMiB'))} / {fmt_mib(memory.get('totalMiB'))}",
+                "Tooltip": f"{fmt_percent(memory_usage)} · {fmt_mib(memory.get('usedMiB'))} / {fmt_mib(memory.get('totalMiB'))}",
+            }
+        )
+
+        for gpu in overview.get("gpus") or []:
+            if not isinstance(gpu, dict):
+                continue
+            gpu_usage = _num(gpu.get("usagePercent"))
+            gpu_details: list[str] = []
+            if gpu.get("celsius") is not None:
+                gpu_details.append(fmt_quantity(gpu.get("celsius"), "celsius"))
+            if gpu.get("watts") is not None:
+                gpu_details.append(fmt_quantity(gpu.get("watts"), "watts"))
+            gauges.append(
+                {
+                    "Id": f"gpu_{len([g for g in gauges if str(g.get('Id', '')).startswith('gpu')])}",
+                    "Label": await tr.text("resource.gpu"),
+                    "Value": fmt_percent_value(gpu_usage),
+                    "Unit": "%",
+                    "Fraction": fraction(gpu_usage),
+                    "Subtitle": " · ".join([str(gpu.get("name") or "GPU"), *gpu_details]),
+                    "Tooltip": f"{gpu.get('name') or 'GPU'} · {fmt_percent(gpu_usage)}",
+                }
+            )
+
+        actions: list[WidgetAction] = []
+        open_action = await self._widget_open_argus_action(ctx)
+        if open_action is not None:
+            actions.append(open_action)
+        overview_action = self._widget_query_action("argus")
+        actions.append(overview_action)
+        return {
+            "InstanceId": instance_id,
+            "Title": await tr.text("widget.overview.title"),
+            "TitleIcon": "relative:images/app.svg",
+            "GaugeStyle": "ring",
+            "Gauges": gauges,
+            "Actions": actions,
+            "CardActionIds": [action["Id"] for action in actions],
+            "UpdatedAtMs": int(time.time() * 1000),
+        }
+
+    async def _widget_stats_snapshot(
+        self,
+        ctx: Context,
+        tr: Translator,
+        instance_id: str,
+        width: int,
+    ) -> WidgetSnapshot:
+        overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
+        metrics: list[WidgetMetric] = []
+
+        cpu = overview.get("cpu") or {}
+        cpu_usage = _num(cpu.get("usagePercent"))
+        cpu_details: list[str] = []
+        if cpu.get("packageCelsius") is not None:
+            cpu_details.append(fmt_quantity(cpu.get("packageCelsius"), "celsius"))
+        if cpu.get("clockMHz"):
+            cpu_details.append(fmt_quantity(cpu.get("clockMHz"), "megahertz"))
+        cpu_action = widget_query_id("argus cpu")
+        metrics.append(
+            {
+                "Id": "cpu",
+                "Label": await tr.text("resource.cpu"),
+                "Value": fmt_percent_value(cpu_usage),
+                "Unit": "%",
+                "Subtitle": " · ".join(cpu_details),
+                "Tooltip": await tr.text(
+                    "overview.cpu.subtitle",
+                    cores=cpu.get("cores") or "—",
+                    logical=cpu.get("logicalProcessors") or "—",
+                ),
+                "ActionIds": [cpu_action],
+            }
+        )
+        if cpu.get("packageCelsius") is not None:
+            metrics.append(
+                {
+                    "Id": "cpu_temp",
+                    "Label": await tr.text("widget.stats.cpu_temp"),
+                    "Value": fmt_quantity(cpu.get("packageCelsius"), "celsius").removesuffix(" °C"),
+                    "Unit": "°C",
+                    "Tooltip": await tr.text("widget.stats.cpu_temp"),
+                }
+            )
+        if cpu.get("packageWatts") is not None:
+            metrics.append(
+                {
+                    "Id": "cpu_power",
+                    "Label": await tr.text("widget.stats.cpu_power"),
+                    "Value": fmt_quantity(cpu.get("packageWatts"), "watts").removesuffix(" W"),
+                    "Unit": "W",
+                    "Tooltip": await tr.text("widget.stats.cpu_power"),
+                }
+            )
+
+        memory = overview.get("memory") or {}
+        memory_usage = _num(memory.get("usedPercent"))
+        memory_action = widget_query_id("argus mem")
+        metrics.append(
+            {
+                "Id": "memory",
+                "Label": await tr.text("resource.memory"),
+                "Value": fmt_percent_value(memory_usage),
+                "Unit": "%",
+                "Subtitle": f"{fmt_mib(memory.get('usedMiB'))} / {fmt_mib(memory.get('totalMiB'))}",
+                "Tooltip": await tr.text(
+                    "overview.memory.subtitle",
+                    used=fmt_mib(memory.get("usedMiB")),
+                    total=fmt_mib(memory.get("totalMiB")),
+                    available=fmt_mib(memory.get("availableMiB")),
+                    committed=fmt_mib(memory.get("committedMiB")),
+                    commit_limit=fmt_mib(memory.get("commitLimitMiB")),
+                ),
+                "ActionIds": [memory_action],
+            }
+        )
+
+        gpu_action = widget_query_id("argus gpu")
+        gpu_index = 0
+        for gpu in overview.get("gpus") or []:
+            if not isinstance(gpu, dict):
+                continue
+            gpu_usage = _num(gpu.get("usagePercent"))
+            metrics.append(
+                {
+                    "Id": "gpu" if gpu_index == 0 else f"gpu_{gpu_index}",
+                    "Label": str(gpu.get("name") or await tr.text("resource.gpu")),
+                    "Value": fmt_percent_value(gpu_usage),
+                    "Unit": "%",
+                    "Subtitle": f"{fmt_mib(gpu.get('dedicatedUsedMiB'))} / {fmt_mib(gpu.get('dedicatedTotalMiB'))}",
+                    "Tooltip": await tr.text(
+                        "overview.gpu.subtitle",
+                        used=fmt_mib(gpu.get("dedicatedUsedMiB")),
+                        total=fmt_mib(gpu.get("dedicatedTotalMiB")),
+                        shared=fmt_mib(gpu.get("sharedUsedMiB")),
+                    ),
+                    "ActionIds": [gpu_action],
+                }
+            )
+            gpu_index += 1
+
+        disks = [d for d in overview.get("disks") or [] if isinstance(d, dict)]
+        disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
+        disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
+        disk_action = widget_query_id("argus disk")
+        metrics.append(
+            {
+                "Id": "disk",
+                "Label": await tr.text("resource.disk"),
+                "Value": fmt_pair(
+                    disk_read,
+                    disk_write,
+                    await tr.text("label.read"),
+                    await tr.text("label.write"),
+                ),
+                "Tooltip": await tr.text("resource.disk"),
+                "ActionIds": [disk_action],
+            }
+        )
+
+        adapters = [n for n in overview.get("networkAdapters") or [] if isinstance(n, dict)]
+        net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
+        net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
+        network_action = widget_query_id("argus net")
+        metrics.append(
+            {
+                "Id": "network",
+                "Label": await tr.text("resource.network"),
+                "Value": fmt_pair(
+                    net_rx,
+                    net_tx,
+                    await tr.text("label.receive"),
+                    await tr.text("label.send"),
+                ),
+                "Tooltip": await tr.text("resource.network"),
+                "ActionIds": [network_action],
+            }
+        )
+
+        processes = overview.get("processes") or {}
+        metrics.append(
+            {
+                "Id": "processes",
+                "Label": await tr.text("widget.stats.processes"),
+                "Value": str(processes.get("count") or "—"),
+                "Tooltip": await tr.text("overview.processes.title", count=processes.get("count") or "—"),
+            }
+        )
+
+        if 0 < width <= 4:
+            metrics = [metric for metric in metrics if str(metric.get("Id") or "") in WIDGET_STATS_CORE_IDS]
+
+        actions: list[WidgetAction] = []
+        open_action = await self._widget_open_argus_action(ctx)
+        if open_action is not None:
+            actions.append(open_action)
+        action_ids = {action["Id"] for action in actions}
+        overview_action = self._widget_query_action("argus")
+        if overview_action["Id"] not in action_ids:
+            actions.append(overview_action)
+            action_ids.add(overview_action["Id"])
+        for metric in metrics:
+            for action_id in metric.get("ActionIds") or []:
+                if not action_id.startswith("open_query:") or action_id in action_ids:
+                    continue
+                query = action_id.split(":", 1)[1]
+                actions.append(self._widget_query_action(query))
+                action_ids.add(action_id)
+
+        return {
+            "InstanceId": instance_id,
+            "Title": await tr.text("widget.stats.title"),
+            "TitleIcon": "relative:images/app.svg",
+            "Stats": metrics,
+            "Actions": actions,
+            "CardActionIds": [action["Id"] for action in actions[:2]],
+            "UpdatedAtMs": int(time.time() * 1000),
+        }
+
+    def _widget_process_settings(self, settings: dict[str, Any]) -> tuple[str, str, int]:
+        raw_sort = str(settings.get("sortBy") or "cpu").strip().lower()
+        sort_by, query_token = WIDGET_PROCESS_SORTS.get(raw_sort, WIDGET_PROCESS_SORTS["cpu"])
+        raw_limit = str(settings.get("limit") or "5").strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = 5
+        return sort_by, query_token, max(1, min(10, limit))
+
+    def _widget_process_accessory(self, sort_by: str, row: dict[str, Any]) -> str:
+        if sort_by == "memory":
+            return fmt_mib_compact(row.get("memoryMiB"))
+        if sort_by == "gpu":
+            return fmt_percent(row.get("gpuPercent"))
+        if sort_by == "disk":
+            return f"{fmt_kibps(row.get('diskReadKiBps'))} · {fmt_kibps(row.get('diskWriteKiBps'))}"
+        if sort_by == "network":
+            return fmt_kibps(row.get("networkKiBps"))
+        return fmt_percent(row.get("cpuPercent"))
+
+    async def _widget_processes_snapshot(
+        self,
+        ctx: Context,
+        tr: Translator,
+        instance_id: str,
+        settings: dict[str, Any],
+    ) -> WidgetSnapshot:
+        sort_by, query_token, limit = self._widget_process_settings(settings)
+        answer = await self._call(ctx, "list_processes", {"sortBy": sort_by, "limit": limit}, cache_ttl=1.0)
+        rows = [row for row in answer.get("processes") or [] if isinstance(row, dict)]
+        list_query = f"argus {query_token}"
+        list_action = self._widget_query_action(list_query)
+        actions: list[WidgetAction] = []
+        open_action = await self._widget_open_argus_action(ctx)
+        if open_action is not None:
+            actions.append(open_action)
+        actions.append(list_action)
+
+        items: list[WidgetItem] = []
+        for row in rows:
+            pid = int(row.get("pid") or 0)
+            name = str(row.get("name") or await tr.text("generic.unknown_process"))
+            subtitle_parts = [f"PID {pid}"]
+            description = str(row.get("description") or "")
+            if description and description.lower() != name.lower():
+                subtitle_parts.append(description)
+            item_action = self._widget_query_action(f"argus pid {pid}")
+            actions.append(item_action)
+            items.append(
+                {
+                    "Id": str(pid),
+                    "Title": name,
+                    "Subtitle": " · ".join(subtitle_parts),
+                    "Accessory": self._widget_process_accessory(sort_by, row),
+                    "ActionId": item_action["Id"],
+                }
+            )
+
+        resource_label = await tr.text(RESOURCE_KEYS.get(sort_by, sort_by))
+        snapshot: WidgetSnapshot = {
+            "InstanceId": instance_id,
+            "Title": await tr.text("widget.top_processes.title"),
+            "TitleIcon": "relative:images/app.svg",
+            "TitleAccessory": [{"Text": resource_label}],
+            "ListLayout": "rows",
+            "Items": items,
+            "Actions": actions,
+            "CardActionIds": [action["Id"] for action in actions if action["Id"] in ("open_argus", list_action["Id"])],
+            "UpdatedAtMs": int(time.time() * 1000),
+        }
+        if not items:
+            snapshot["EmptyState"] = {
+                "Title": await tr.text("process.no_data_title"),
+                "Subtitle": await tr.text("process.empty_subtitle"),
+            }
+        return snapshot
+
+    def _widget_history_settings(self, settings: dict[str, Any]) -> tuple[str, str]:
+        raw_range = str(settings.get("range") or "24h").strip().lower()
+        range_token = raw_range if raw_range in WIDGET_HISTORY_RANGES else "24h"
+        raw_metric = str(settings.get("metric") or "cpu").strip().lower()
+        metric = TREND_METRIC_ALIASES.get(raw_metric, "cpu")
+        if metric not in TREND_METRIC_PRESETS:
+            metric = "cpu"
+        return range_token, metric
+
+    async def _widget_history_snapshot(
+        self,
+        ctx: Context,
+        tr: Translator,
+        instance_id: str,
+        settings: dict[str, Any],
+    ) -> WidgetSnapshot:
+        range_token, metric = self._widget_history_settings(settings)
+        now = datetime.now().astimezone()
+        parsed = parse_history_range(range_token, now, default="24h")
+        if parsed is None:
+            parsed = (now - timedelta(hours=24), now, "history.range.24h", "24h")
+        start, end, range_label, canonical_range = parsed
+        metric_label = await tr.text(TREND_METRIC_LABEL_KEYS.get(metric, "resource.cpu"))
+        trend_action = self._widget_query_action(f"argus trend {canonical_range} {metric}")
+        actions: list[WidgetAction] = []
+        open_action = await self._widget_open_argus_action(ctx)
+        if open_action is not None:
+            actions.append(open_action)
+        actions.append(trend_action)
+
+        snapshot: WidgetSnapshot = {
+            "InstanceId": instance_id,
+            "Title": await tr.text("widget.history.title"),
+            "TitleIcon": "relative:images/app.svg",
+            "TitleAccessory": [{"Text": await tr.text(range_label)}, {"Text": metric_label}],
+            "Charts": [],
+            "Actions": actions,
+            "CardActionIds": [action["Id"] for action in actions],
+            "UpdatedAtMs": int(time.time() * 1000),
+        }
+
+        metrics = await self._history_metrics(ctx)
+        preset_keys = TREND_METRIC_PRESETS.get(metric, ["cpu"])
+        present_keys = [key for key in preset_keys if key in metrics]
+        if not present_keys:
+            snapshot["EmptyState"] = {
+                "Title": await tr.text("widget.history.empty_title"),
+                "Subtitle": await tr.text("widget.history.empty_subtitle"),
+            }
+            return snapshot
+
+        answer = await self._call(
+            ctx,
+            "get_history_series",
+            {
+                "keys": present_keys,
+                "from": start.isoformat(timespec="seconds"),
+                "to": end.isoformat(timespec="seconds"),
+                "points": 24,
+            },
+            cache_ttl=30.0,
+        )
+        at = [str(value) for value in answer.get("at") or []]
+        series = answer.get("series") or {}
+        charts: list[WidgetChart] = []
+        for key in present_keys:
+            info = series.get(key)
+            if not isinstance(info, dict):
+                continue
+            means = info.get("mean") or []
+            points: list[WidgetTimedPoint] = []
+            for index, at_text in enumerate(at):
+                millis = iso_to_millis(at_text)
+                if millis is None:
+                    continue
+                value = _num(means[index]) if index < len(means) else None
+                points.append({"Time": millis, "Value": value})
+            if not points:
+                continue
+            unit = str(info.get("unit") or (metrics.get(key) or {}).get("unit") or "")
+            if len(present_keys) > 1 and key in TREND_KEY_LABEL_KEYS:
+                key_label = await tr.text(TREND_KEY_LABEL_KEYS[key])
+            elif len(present_keys) > 1:
+                key_label = str((metrics.get(key) or {}).get("label") or key)
+            else:
+                key_label = metric_label
+            series_payload: WidgetLineSeries = {"Points": points}
+            if unit == "percent":
+                series_payload["Min"] = 0.0
+                series_payload["Max"] = 100.0
+            charts.append(
+                {
+                    "type": "line-chart",
+                    "Id": f"chart-{key}",
+                    "Title": f"{key_label} ({unit})" if unit else key_label,
+                    "Series": series_payload,
+                }
+            )
+
+        if not charts:
+            snapshot["EmptyState"] = {
+                "Title": await tr.text("widget.history.empty_title"),
+                "Subtitle": await tr.text("widget.history.empty_subtitle"),
+            }
+            return snapshot
+        snapshot["Charts"] = charts
+        return snapshot
+
+    async def get_widget_snapshots(
+        self,
+        ctx: Context,
+        option: GetWidgetSnapshotsOption,
+    ) -> GetWidgetSnapshotsResult:
+        tr = Translator(self.api, ctx)
+        snapshots: list[WidgetSnapshot] = []
+        for instance in option.get("Instances") or []:
+            instance_id = str(instance.get("InstanceId") or "")
+            widget_id = str(instance.get("WidgetId") or "")
+            settings = instance.get("Settings") or {}
+            try:
+                if widget_id == WIDGET_OVERVIEW_ID:
+                    snapshot = await self._widget_overview_snapshot(ctx, tr, instance_id)
+                elif widget_id == WIDGET_STATS_ID:
+                    snapshot = await self._widget_stats_snapshot(ctx, tr, instance_id, int(instance.get("Width") or 0))
+                elif widget_id == WIDGET_PROCESSES_ID:
+                    snapshot = await self._widget_processes_snapshot(ctx, tr, instance_id, settings)
+                elif widget_id == WIDGET_HISTORY_ID:
+                    snapshot = await self._widget_history_snapshot(ctx, tr, instance_id, settings)
+                else:
+                    snapshot = await self._widget_failure_snapshot(
+                        ctx,
+                        tr,
+                        instance_id,
+                        widget_id,
+                        ArgusError("unknown_widget", raw_message=widget_id),
+                    )
+            except ArgusError as exc:
+                snapshot = await self._widget_failure_snapshot(ctx, tr, instance_id, widget_id, exc)
+            except Exception as exc:  # noqa: BLE001 - one broken card must not break the rest
+                await self.api.log(ctx, LogLevel.ERROR, f"argus widget snapshot failed: {exc!r}")
+                snapshot = await self._widget_failure_snapshot(
+                    ctx,
+                    tr,
+                    instance_id,
+                    widget_id,
+                    ArgusError("internal_error", error=str(exc)),
+                )
+            snapshots.append(snapshot)
+        return {"Snapshots": snapshots}
+
+    async def run_widget_action(self, ctx: Context, option: RunWidgetActionOption) -> RunWidgetActionResult:
+        action_id = str(option.get("ActionId") or "")
+        try:
+            if action_id == "open_argus":
+                executable = await self._executable(ctx)
+                try:
+                    await asyncio.to_thread(subprocess.Popen, [executable], close_fds=True)
+                except OSError as exc:
+                    message = await Translator(self.api, ctx).text("toast.open_argus_failed", error=str(exc))
+                    await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
+                    return {"Success": False}
+                return {"Success": True}
+            if action_id.startswith("open_query:"):
+                query_text = action_id.split(":", 1)[1].strip()
+                if query_text:
+                    await self.api.change_query(
+                        ctx,
+                        ChangeQueryParam(query_type=QueryType.INPUT, query_text=query_text),
+                    )
+                    return {"Success": True}
+        except ArgusError as exc:
+            tr = Translator(self.api, ctx)
+            await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=await self._error_message(tr, exc)))
+        return {"Success": False}
 
     # -- shared actions ------------------------------------------------------
 

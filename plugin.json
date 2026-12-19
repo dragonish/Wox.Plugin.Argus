@@ -7,7 +7,7 @@
     "Description": "i18n:plugin_description",
     "Author": "dragonish",
     "Version": "1.1.0",
-    "MinWoxVersion": "2.0.4",
+    "MinWoxVersion": "2.5.3",
     "Runtime": "python",
     "Website": "https://github.com/dragonish/Wox.Plugin.Argus",
     "Entry": "main.py",
@@ -72,6 +72,168 @@
         {
             "Command": "help",
             "Description": "i18n:command_help"
+        }
+    ],
+    "Widgets": [
+        {
+            "Id": "argus-overview",
+            "Name": "i18n:widget_overview_name",
+            "Template": "gauges",
+            "Title": "i18n:widget_overview_name",
+            "TitleIcon": "relative:images/app.svg",
+            "RefreshIntervalSeconds": 10
+        },
+        {
+            "Id": "argus-stats",
+            "Name": "i18n:widget_stats_name",
+            "Template": "stats",
+            "Title": "i18n:widget_stats_name",
+            "TitleIcon": "relative:images/app.svg",
+            "RefreshIntervalSeconds": 10
+        },
+        {
+            "Id": "argus-top-processes",
+            "Name": "i18n:widget_top_processes_name",
+            "Template": "list",
+            "Title": "i18n:widget_top_processes_name",
+            "TitleIcon": "relative:images/app.svg",
+            "RefreshIntervalSeconds": 10,
+            "SettingDefinitions": [
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "sortBy",
+                        "Label": "i18n:widget_setting_sort_by",
+                        "DefaultValue": "cpu",
+                        "Options": [
+                            {
+                                "Label": "i18n:widget_sort_cpu",
+                                "Value": "cpu"
+                            },
+                            {
+                                "Label": "i18n:widget_sort_mem",
+                                "Value": "mem"
+                            },
+                            {
+                                "Label": "i18n:widget_sort_gpu",
+                                "Value": "gpu"
+                            },
+                            {
+                                "Label": "i18n:widget_sort_disk",
+                                "Value": "disk"
+                            },
+                            {
+                                "Label": "i18n:widget_sort_net",
+                                "Value": "net"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "limit",
+                        "Label": "i18n:widget_setting_limit",
+                        "DefaultValue": "5",
+                        "Options": [
+                            {
+                                "Label": "3",
+                                "Value": "3"
+                            },
+                            {
+                                "Label": "5",
+                                "Value": "5"
+                            },
+                            {
+                                "Label": "8",
+                                "Value": "8"
+                            },
+                            {
+                                "Label": "10",
+                                "Value": "10"
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "Id": "argus-history",
+            "Name": "i18n:widget_history_name",
+            "Template": "charts",
+            "Title": "i18n:widget_history_name",
+            "TitleIcon": "relative:images/app.svg",
+            "RefreshIntervalSeconds": 60,
+            "SettingDefinitions": [
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "range",
+                        "Label": "i18n:widget_setting_range",
+                        "DefaultValue": "24h",
+                        "Options": [
+                            {
+                                "Label": "i18n:widget_range_1h",
+                                "Value": "1h"
+                            },
+                            {
+                                "Label": "i18n:widget_range_24h",
+                                "Value": "24h"
+                            },
+                            {
+                                "Label": "i18n:widget_range_7d",
+                                "Value": "7d"
+                            },
+                            {
+                                "Label": "i18n:widget_range_30d",
+                                "Value": "30d"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "metric",
+                        "Label": "i18n:widget_setting_metric",
+                        "DefaultValue": "cpu",
+                        "Options": [
+                            {
+                                "Label": "i18n:widget_metric_cpu",
+                                "Value": "cpu"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_temp",
+                                "Value": "temp"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_power",
+                                "Value": "power"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_mem",
+                                "Value": "mem"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_gpu",
+                                "Value": "gpu"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_disk",
+                                "Value": "disk"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_net",
+                                "Value": "net"
+                            },
+                            {
+                                "Label": "i18n:widget_metric_battery",
+                                "Value": "battery"
+                            }
+                        ]
+                    }
+                }
+            ]
         }
     ],
     "Features": [
@@ -152,7 +314,32 @@
             "setting_result_limit": "Result limit",
             "setting_result_limit_tooltip": "Maximum number of processes shown (1-50).",
             "setting_confirm_end_process": "Confirm before ending a process",
-            "setting_confirm_end_process_tooltip": "Show a confirmation form before terminating a process."
+            "setting_confirm_end_process_tooltip": "Show a confirmation form before terminating a process.",
+            "widget_overview_name": "System Load",
+            "widget_stats_name": "System Readings",
+            "widget_top_processes_name": "Top Processes",
+            "widget_history_name": "Usage History",
+            "widget_setting_sort_by": "Sort processes by",
+            "widget_setting_limit": "Process count",
+            "widget_setting_range": "Time range",
+            "widget_setting_metric": "Metric",
+            "widget_sort_cpu": "CPU usage",
+            "widget_sort_mem": "Memory",
+            "widget_sort_gpu": "GPU usage",
+            "widget_sort_disk": "Disk activity",
+            "widget_sort_net": "Network activity",
+            "widget_range_1h": "Last hour",
+            "widget_range_24h": "Last 24 hours",
+            "widget_range_7d": "Last 7 days",
+            "widget_range_30d": "Last 30 days",
+            "widget_metric_cpu": "CPU",
+            "widget_metric_temp": "CPU temperature",
+            "widget_metric_power": "CPU power",
+            "widget_metric_mem": "Memory used",
+            "widget_metric_gpu": "GPU",
+            "widget_metric_disk": "Disk read/write",
+            "widget_metric_net": "Network receive/send",
+            "widget_metric_battery": "Battery"
         },
         "zh_CN": {
             "plugin_description": "查询 Argus 任务管理器：系统概览、进程、历史记录、服务和启动项",
@@ -173,7 +360,32 @@
             "setting_result_limit": "结果数量上限",
             "setting_result_limit_tooltip": "最多显示的进程数量（1-50）。",
             "setting_confirm_end_process": "结束进程前确认",
-            "setting_confirm_end_process_tooltip": "结束进程前先显示确认表单。"
+            "setting_confirm_end_process_tooltip": "结束进程前先显示确认表单。",
+            "widget_overview_name": "系统负载",
+            "widget_stats_name": "系统读数",
+            "widget_top_processes_name": "高占用进程",
+            "widget_history_name": "使用历史",
+            "widget_setting_sort_by": "进程排序依据",
+            "widget_setting_limit": "显示数量",
+            "widget_setting_range": "时间范围",
+            "widget_setting_metric": "指标",
+            "widget_sort_cpu": "CPU 占用",
+            "widget_sort_mem": "内存",
+            "widget_sort_gpu": "GPU 占用",
+            "widget_sort_disk": "磁盘活动",
+            "widget_sort_net": "网络活动",
+            "widget_range_1h": "最近 1 小时",
+            "widget_range_24h": "最近 24 小时",
+            "widget_range_7d": "最近 7 天",
+            "widget_range_30d": "最近 30 天",
+            "widget_metric_cpu": "CPU",
+            "widget_metric_temp": "CPU 温度",
+            "widget_metric_power": "CPU 功耗",
+            "widget_metric_mem": "内存占用",
+            "widget_metric_gpu": "GPU",
+            "widget_metric_disk": "磁盘读/写",
+            "widget_metric_net": "网络接收/发送",
+            "widget_metric_battery": "电池"
         }
     }
 }

@@ -276,5 +276,19 @@
   "generic.no_volumes": "无卷标",
   "generic.no_data": "无数据",
   "generic.yes": "是",
-  "generic.no": "否"
+  "generic.no": "否",
+
+  "widget.unknown": "未知的小组件",
+  "widget.overview.title": "系统负载",
+  "widget.stats.title": "系统读数",
+  "widget.stats.cpu_temp": "CPU 温度",
+  "widget.stats.cpu_power": "CPU 功耗",
+  "widget.stats.processes": "进程数",
+  "widget.top_processes.title": "高占用进程",
+  "widget.history.title": "使用历史",
+  "widget.history.empty_title": "暂无历史数据",
+  "widget.history.empty_subtitle": "Argus 在该指标和时间范围内没有记录到样本。",
+  "widget.action.open_overview": "打开 Argus 概览",
+  "widget.action.open_sorted": "打开进程列表",
+  "widget.action.open_trend": "打开历史趋势"
 }

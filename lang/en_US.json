@@ -276,5 +276,19 @@
   "generic.no_volumes": "No volumes",
   "generic.no_data": "No data",
   "generic.yes": "Yes",
-  "generic.no": "No"
+  "generic.no": "No",
+
+  "widget.unknown": "Unknown widget",
+  "widget.overview.title": "System Load",
+  "widget.stats.title": "System Readings",
+  "widget.stats.cpu_temp": "CPU temperature",
+  "widget.stats.cpu_power": "CPU power",
+  "widget.stats.processes": "Processes",
+  "widget.top_processes.title": "Top Processes",
+  "widget.history.title": "Usage History",
+  "widget.history.empty_title": "No history data",
+  "widget.history.empty_subtitle": "Argus has no recorded samples for this metric and range.",
+  "widget.action.open_overview": "Open Argus overview",
+  "widget.action.open_sorted": "Open process list",
+  "widget.action.open_trend": "Open history trend"
 }

@@ -7,7 +7,7 @@ Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus tas
 ## Requirements
 
 - Windows
-- Wox 2.0.4 or later
+- Wox 2.5.3 or later (required for homepage widgets)
 - Argus task manager installed and running (keeping it in the system tray is enough)
 - Argus v0.9.0 or later is recommended: window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without window titles
 - **Allow AI client access** enabled in the Argus settings
@@ -43,3 +43,16 @@ Depending on the selected result, available actions include opening Argus, viewi
 - **Path to argus.exe** — Leave empty to detect common install locations and Scoop automatically, or enter the full path to `argus.exe` if it is not found.
 - **Result limit** — Maximum number of processes shown (`1`–`50`, default `15`).
 - **Confirm before ending a process** — Show a confirmation form before terminating a process (enabled by default).
+
+## Homepage widgets
+
+On Wox 2.5.3 or later, enable **Homepage** as the start page with widgets turned on, then open the widget editor (search `widgets`) to add any of the Argus cards:
+
+| Widget | Template | Shows | Options |
+| --- | --- | --- | --- |
+| **System Load** | `gauges` | CPU, memory and GPU utilization gauges | — |
+| **System Readings** | `stats` | CPU usage, temperature and power, memory, GPU, disk and network traffic, process count | — |
+| **Top Processes** | `list` | Highest-usage processes with PID and usage | Sort by `cpu`, `mem`, `gpu`, `disk`, or `net`; process count `3`, `5`, `8`, or `10` |
+| **Usage History** | `charts` | Historical trend line charts from Argus history | Time range `1h`, `24h`, `7d`, or `30d`; metric `cpu`, `temp`, `power`, `mem`, `gpu`, `disk`, `net`, or `battery` |
+
+Press Enter on a card to open Argus; card actions can also jump straight to the matching `argus` query, process details, or history trend.
