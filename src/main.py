@@ -2914,18 +2914,24 @@ class ArgusPlugin(Plugin):
                 peaks = info.get("max") or []
                 mean_value = means[index] if index < len(means) else None
                 peak_value = peaks[index] if index < len(peaks) else None
+                label_prefix = f"{key_labels[key]} " if len(active_keys) > 1 else ""
                 parts.append(
                     await tr.text(
-                        "history.trend.bucket_value",
-                        label=key_labels[key] if len(active_keys) > 1 else "",
+                        "history.trend.bucket_mean",
+                        label=label_prefix,
                         mean=fmt_quantity(mean_value, unit),
-                        max=fmt_quantity(peak_value, unit),
                     )
                 )
                 if len(tails) < 2:
-                    tails.append(tail(await tr.text("history.trend.tail_mean", value=fmt_quantity(mean_value, unit))))
-                if len(tails) < 2:
-                    tails.append(tail(await tr.text("history.trend.tail_max", value=fmt_quantity(peak_value, unit))))
+                    tails.append(
+                        tail(
+                            await tr.text(
+                                "history.trend.tail_peak",
+                                label=label_prefix,
+                                value=fmt_quantity(peak_value, unit),
+                            )
+                        )
+                    )
             results.append(
                 Result(
                     title=f"{fmt_iso_time(at_text)}",

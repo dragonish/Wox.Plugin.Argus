@@ -840,8 +840,11 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(summary.group, api.tr("group.history_trend"))
         self.assertEqual(summary.actions[1].id, "view_history_processes")
         bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
-        self.assertEqual(bucket.tails[0].text, api.tr("history.trend.tail_mean", value="7.2%"))
-        self.assertEqual(bucket.tails[1].text, api.tr("history.trend.tail_max", value="42.9%"))
+        self.assertEqual(bucket.sub_title, api.tr("history.trend.bucket_mean", label="", mean="7.2%"))
+        self.assertEqual(
+            [tail.text for tail in bucket.tails],
+            [api.tr("history.trend.tail_peak", label="", value="42.9%")],
+        )
         gap_results = [result for result in response.results if result.title == api.tr("history.trend.gap_title")]
         self.assertEqual(len(gap_results), 1)
         self.assertIn("shutdown", gap_results[0].sub_title)
@@ -857,8 +860,47 @@ class TestQueries(unittest.TestCase):
         self.assertIn(f"**{api.tr('history.trend.key.write')}** (B/s)", response.results[0].preview.preview_data)
         self.assertNotIn("bytesPerSecond", response.results[0].preview.preview_data)
         bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
-        self.assertIn(api.tr("history.trend.key.read"), bucket.sub_title)
-        self.assertIn(api.tr("history.trend.key.write"), bucket.sub_title)
+        read_label = f"{api.tr('history.trend.key.read')} "
+        write_label = f"{api.tr('history.trend.key.write')} "
+        self.assertEqual(
+            bucket.sub_title,
+            " · ".join(
+                [
+                    api.tr("history.trend.bucket_mean", label=read_label, mean="1.0 KiB/s"),
+                    api.tr("history.trend.bucket_mean", label=write_label, mean="1.0 KiB/s"),
+                ]
+            ),
+        )
+        self.assertEqual(
+            [tail.text for tail in bucket.tails],
+            [
+                api.tr("history.trend.tail_peak", label=read_label, value="10.0 KiB/s"),
+                api.tr("history.trend.tail_peak", label=write_label, value="10.0 KiB/s"),
+            ],
+        )
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "7d net", command="trend")
+        self.assertEqual(calls[1][1]["keys"], ["netReceive", "netSend"])
+        bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
+        receive_label = f"{api.tr('label.receive')} "
+        send_label = f"{api.tr('label.send')} "
+        self.assertEqual(
+            bucket.sub_title,
+            " · ".join(
+                [
+                    api.tr("history.trend.bucket_mean", label=receive_label, mean="1.0 KiB/s"),
+                    api.tr("history.trend.bucket_mean", label=send_label, mean="1.0 KiB/s"),
+                ]
+            ),
+        )
+        self.assertEqual(
+            [tail.text for tail in bucket.tails],
+            [
+                api.tr("history.trend.tail_peak", label=receive_label, value="10.0 KiB/s"),
+                api.tr("history.trend.tail_peak", label=send_label, value="10.0 KiB/s"),
+            ],
+        )
 
         plugin, api, calls = make_plugin()
         response = run_query(plugin, "battery", command="trend")
