@@ -2,12 +2,14 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from wox_plugin import ActionContext, Context, Query, QueryEnv, QueryType, Selection
 
@@ -15,6 +17,7 @@ from src.main import (
     ArgusError,
     ArgusMcpClient,
     ArgusPlugin,
+    Translator,
     clean_window_titles,
     find_argus_executable,
     fmt_kibps,
@@ -24,6 +27,7 @@ from src.main import (
     history_moment,
     history_range,
     iso_to_millis,
+    launch_detached,
     md_escape_inline,
     parse_group_argument,
     parse_history_argument,
@@ -1269,6 +1273,44 @@ class TestWidgets(unittest.TestCase):
         self.assertEqual(api.changed_queries, ["argus cpu"])
         self.assertFalse(self._action(plugin, "nope")["Success"])
         self.assertFalse(self._action(plugin, "open_query:")["Success"])
+
+    def test_open_argus_launches_detached(self) -> None:
+        plugin, api, _calls = make_plugin()
+        captured: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_popen(args: list[str], **kwargs: Any) -> Any:
+            captured.append((list(args), kwargs))
+            return mock.Mock()
+
+        with mock.patch.object(subprocess, "Popen", side_effect=fake_popen):
+            widget_result = self._action(plugin, "open_argus", "argus-overview")
+            self.assertTrue(widget_result["Success"])
+            self.assertEqual(captured[-1][0], [plugin.executable_override])
+            self.assertTrue(captured[-1][1]["close_fds"])
+            self.assertEqual(captured[-1][1]["creationflags"], subprocess.DETACHED_PROCESS)
+
+            launch_detached(r"C:\Program Files\Argus\argus.exe")
+            self.assertEqual(captured[-1][0], [r"C:\Program Files\Argus\argus.exe"])
+            self.assertEqual(captured[-1][1]["creationflags"], subprocess.DETACHED_PROCESS)
+
+            launch_detached(["explorer.exe", "/select,C:\\Temp"])
+            self.assertEqual(captured[-1][0], ["explorer.exe", "/select,C:\\Temp"])
+            self.assertEqual(captured[-1][1]["creationflags"], subprocess.DETACHED_PROCESS)
+
+            # Query result actions use the same detached launcher.
+            action = asyncio.run(plugin._open_argus_action(Translator(api, Context.new()), plugin.executable_override or ""))
+            assert action.action is not None
+            asyncio.run(action.action(Context.new(), ActionContext()))
+            self.assertEqual(captured[-1][0], [plugin.executable_override])
+            self.assertEqual(captured[-1][1]["creationflags"], subprocess.DETACHED_PROCESS)
+
+    def test_open_argus_failure_reports_toast(self) -> None:
+        plugin, api, _calls = make_plugin()
+        plugin.executable_override = None
+        api.settings["argus_path"] = r"C:\definitely\missing\argus.exe"
+        result = self._action(plugin, "open_argus", "argus-overview")
+        self.assertFalse(result["Success"])
+        self.assertEqual(api.toasts, [api.tr("error.configured_path_missing", path=r"C:\definitely\missing\argus.exe")])
 
     def test_widget_i18n_keys(self) -> None:
         plugin, _api, _calls = make_plugin("zh_CN")

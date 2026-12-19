@@ -731,12 +731,23 @@ def terminate_process(pid: int) -> tuple[bool, str]:
         kernel32.CloseHandle(handle)
 
 
+def launch_detached(command: str | list[str]) -> None:
+    """Start an independent Windows app outside Wox's plugin job.
+
+    Wox assigns each plugin host to a kill-on-close Job Object. Python children
+    only break away when launched with DETACHED_PROCESS, which the host extends
+    with CREATE_BREAKAWAY_FROM_JOB.
+    """
+    args = [command] if isinstance(command, str) else list(command)
+    subprocess.Popen(args, close_fds=True, creationflags=subprocess.DETACHED_PROCESS)  # type: ignore[attr-defined]
+
+
 def open_in_explorer(path: str) -> None:
     expanded = expand_path(path)
     if os.path.isdir(expanded):
         os.startfile(expanded)  # type: ignore[attr-defined]  # Windows only
     else:
-        subprocess.Popen(["explorer.exe", f"/select,{expanded}"])
+        launch_detached(["explorer.exe", f"/select,{expanded}"])
 
 
 # ---------------------------------------------------------------------------
@@ -1543,7 +1554,7 @@ class ArgusPlugin(Plugin):
             if action_id == "open_argus":
                 executable = await self._executable(ctx)
                 try:
-                    await asyncio.to_thread(subprocess.Popen, [executable], close_fds=True)
+                    await asyncio.to_thread(launch_detached, executable)
                 except OSError as exc:
                     message = await Translator(self.api, ctx).text("toast.open_argus_failed", error=str(exc))
                     await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
@@ -1567,7 +1578,7 @@ class ArgusPlugin(Plugin):
     async def _open_argus_action(self, tr: Translator, executable: str) -> ResultAction:
         async def run(ctx: Context, action_ctx: ActionContext) -> None:
             try:
-                await asyncio.to_thread(subprocess.Popen, [executable], close_fds=True)
+                await asyncio.to_thread(launch_detached, executable)
             except OSError as exc:
                 message = await Translator(self.api, ctx).text("toast.open_argus_failed", error=str(exc))
                 await self.api.show_toast_msg(ctx, ShowToastMsgOption(message=message))
