@@ -615,6 +615,24 @@ def fmt_iso_time(text: Any, *, with_date: bool = True) -> str:
     return f"{parsed:%m-%d %H:%M}" if with_date else f"{parsed:%H:%M}"
 
 
+def fmt_time_range(start: Any, end: Any) -> str:
+    """Format an ISO time range compactly for a result subtitle."""
+    raw_start = str(start or "")
+    raw_end = str(end or "")
+    if not raw_start and not raw_end:
+        return "—"
+    try:
+        start_dt = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+        end_dt = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    else:
+        if start_dt.date() == end_dt.date():
+            return f"{start_dt:%m-%d %H:%M}–{end_dt:%H:%M}"
+        return f"{start_dt:%m-%d %H:%M}–{end_dt:%m-%d %H:%M}"
+    return f"{fmt_iso_time(raw_start)}–{fmt_iso_time(raw_end)}"
+
+
 def iso_to_millis(value: Any) -> int | None:
     raw = str(value or "")
     if not raw:
@@ -2537,7 +2555,12 @@ class ArgusPlugin(Plugin):
                 tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
         elif sort_by == "memory":
             if memory_peak is not None:
-                tails.append(tail(await tr.text("history.process.tail_memory_peak", value=fmt_mib(memory_peak))))
+                tails.append(
+                    tail(
+                        await tr.text("history.process.tail_memory_peak", value=fmt_mib_compact(memory_peak)),
+                        tooltip=await tr.text("history.process.tail_memory_peak", value=fmt_mib(memory_peak)),
+                    )
+                )
             await add_cpu()
         elif sort_by == "disk":
             if disk_read is not None or disk_write is not None:
@@ -2545,15 +2568,25 @@ class ArgusPlugin(Plugin):
                     tail(
                         await tr.text(
                             "history.process.tail_disk",
+                            read=fmt_mib_compact(row.get("diskReadMiB")),
+                            write=fmt_mib_compact(row.get("diskWriteMiB")),
+                        ),
+                        tooltip=await tr.text(
+                            "history.process.tail_disk",
                             read=fmt_mib(row.get("diskReadMiB")),
                             write=fmt_mib(row.get("diskWriteMiB")),
-                        )
+                        ),
                     )
                 )
             await add_cpu()
         elif sort_by == "network":
             if network is not None:
-                tails.append(tail(await tr.text("history.process.tail_network", value=fmt_mib(network))))
+                tails.append(
+                    tail(
+                        await tr.text("history.process.tail_network", value=fmt_mib_compact(network)),
+                        tooltip=await tr.text("history.process.tail_network", value=fmt_mib(network)),
+                    )
+                )
             await add_cpu()
         elif sort_by == "gpu":
             if gpu_avg is not None:
@@ -2562,6 +2595,46 @@ class ArgusPlugin(Plugin):
         else:
             await add_cpu()
         return tails
+
+    async def _history_process_preview(self, tr: Translator, row: dict[str, Any]) -> str:
+        name = str(row.get("name") or await tr.text("generic.unknown_program"))
+        lines = [
+            await tr.text(
+                "history.process.preview.title",
+                name=md_escape(name),
+                pid=row.get("pid") or "—",
+            )
+        ]
+        cpu_avg = _num(row.get("cpuAveragePercent"))
+        cpu_peak = _num(row.get("cpuPeakPercent"))
+        if cpu_avg is not None or cpu_peak is not None:
+            lines.append(
+                await tr.text(
+                    "history.process.preview.cpu",
+                    average=fmt_percent(row.get("cpuAveragePercent")),
+                    peak=fmt_percent(row.get("cpuPeakPercent")),
+                )
+            )
+        gpu_avg = _num(row.get("gpuAveragePercent"))
+        if gpu_avg is not None and gpu_avg > 0:
+            lines.append(await tr.text("history.process.preview.gpu", value=fmt_percent(gpu_avg)))
+        if _num(row.get("memoryPeakMiB")) is not None:
+            lines.append(await tr.text("history.process.preview.memory", value=fmt_mib(row.get("memoryPeakMiB"))))
+        if _num(row.get("diskReadMiB")) is not None or _num(row.get("diskWriteMiB")) is not None:
+            lines.append(
+                await tr.text(
+                    "history.process.preview.disk",
+                    read=fmt_mib(row.get("diskReadMiB")),
+                    write=fmt_mib(row.get("diskWriteMiB")),
+                )
+            )
+        if _num(row.get("networkMiB")) is not None:
+            lines.append(await tr.text("history.process.preview.network", value=fmt_mib(row.get("networkMiB"))))
+        first_seen = str(row.get("firstSeen") or "")
+        last_seen = str(row.get("lastSeen") or "")
+        if first_seen or last_seen:
+            lines.append(await tr.text("history.process.preview.range", range=fmt_time_range(first_seen, last_seen)))
+        return "\n".join(lines)
 
     async def _history_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
         executable = await self._executable(ctx)
@@ -2665,18 +2738,14 @@ class ArgusPlugin(Plugin):
                     sub_title=await tr.text(
                         "history.process.subtitle",
                         pid=row.get("pid") or "—",
-                        memory_peak=fmt_mib(row.get("memoryPeakMiB")),
-                        disk_read=fmt_mib(row.get("diskReadMiB")),
-                        disk_write=fmt_mib(row.get("diskWriteMiB")),
-                        network=fmt_mib(row.get("networkMiB")),
-                        first_seen=row.get("firstSeen") or "",
-                        last_seen=row.get("lastSeen") or "",
+                        range=fmt_time_range(row.get("firstSeen"), row.get("lastSeen")),
                     ),
                     icon=icon(),
                     score=score,
                     group=group_top_programs,
                     group_score=90,
                     tails=history_tails,
+                    preview=markdown_preview(await self._history_process_preview(tr, row), hidden=True),
                     actions=[
                         self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
                         self._copy_action("copy_program_name", copy_program_name, name),
@@ -2696,11 +2765,7 @@ class ArgusPlugin(Plugin):
         }
         group_events = await tr.text("group.history_events")
         for event in events.get("events") or []:
-            event_range = await tr.text(
-                "history.event.range",
-                start=event.get("from") or "",
-                end=event.get("to") or "",
-            )
+            event_range = fmt_time_range(event.get("from"), event.get("to"))
             if event.get("kind") == "notRecorded":
                 title = await tr.text("history.event.not_recorded")
                 subtitle = await tr.text(
@@ -2968,6 +3033,34 @@ class ArgusPlugin(Plugin):
             score -= 1
         return results
 
+    async def _history_moment_process_preview(self, tr: Translator, row: dict[str, Any]) -> str:
+        name = str(row.get("name") or await tr.text("generic.unknown_program"))
+        lines = [
+            await tr.text(
+                "history.process.preview.title",
+                name=md_escape(name),
+                pid=row.get("pid") or "—",
+            )
+        ]
+        if _num(row.get("cpuPercent")) is not None:
+            lines.append(await tr.text("history.moment.process.preview.cpu", value=fmt_percent(row.get("cpuPercent"))))
+        gpu = _num(row.get("gpuPercent"))
+        if gpu is not None and gpu > 0:
+            lines.append(await tr.text("history.moment.process.preview.gpu", value=fmt_percent(gpu)))
+        if _num(row.get("memoryMiB")) is not None:
+            lines.append(await tr.text("history.moment.process.preview.memory", value=fmt_mib(row.get("memoryMiB"))))
+        if _num(row.get("diskReadKiBps")) is not None or _num(row.get("diskWriteKiBps")) is not None:
+            lines.append(
+                await tr.text(
+                    "history.process.preview.disk",
+                    read=fmt_kibps(row.get("diskReadKiBps")),
+                    write=fmt_kibps(row.get("diskWriteKiBps")),
+                )
+            )
+        if _num(row.get("networkKiBps")) is not None:
+            lines.append(await tr.text("history.process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
+        return "\n".join(lines)
+
     async def _history_moment_results(
         self,
         ctx: Context,
@@ -3050,8 +3143,6 @@ class ArgusPlugin(Plugin):
                 actions=[open_argus],
             )
         ]
-        disk_read = await tr.text("label.disk_read")
-        disk_write = await tr.text("label.disk_write")
         search_same_name = await tr.text("action.search_same_name")
         group_top_at_time = await tr.text("group.top_processes_at_time")
         unknown_program = await tr.text("generic.unknown_program")
@@ -3069,15 +3160,13 @@ class ArgusPlugin(Plugin):
                     sub_title=await tr.text(
                         "history.moment.process.subtitle",
                         pid=row.get("pid") or "—",
-                        memory=fmt_mib(row.get("memoryMiB")),
-                        disk=fmt_pair(row.get("diskReadKiBps"), row.get("diskWriteKiBps"), disk_read, disk_write),
-                        network=fmt_kibps(row.get("networkKiBps")),
                     ),
                     icon=icon(),
                     score=999 - index,
                     group=group_top_at_time,
                     group_score=90,
                     tails=moment_tails,
+                    preview=markdown_preview(await self._history_moment_process_preview(tr, row), hidden=True),
                     actions=[
                         self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
                         open_argus,
@@ -3101,7 +3190,6 @@ class ArgusPlugin(Plugin):
                         score=most_score,
                         group=group_most,
                         group_score=70,
-                        tails=[tail(await tr.text("history.moment.most_processes_tail", count=count_text))],
                         actions=[
                             self._change_query_action("search_same_name", search_same_name, f"argus {most_name}"),
                             open_argus,

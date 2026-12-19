@@ -24,6 +24,7 @@ from src.main import (
     fmt_mib,
     fmt_mib_compact,
     fmt_quantity,
+    fmt_time_range,
     history_moment,
     history_range,
     iso_to_millis,
@@ -491,6 +492,14 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(fmt_mib_compact(512), "512M")
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
         self.assertEqual(fmt_mib_compact(None), "—")
+        self.assertEqual(
+            fmt_time_range("2026-12-13T08:00:00+08:00", "2026-12-13T23:00:00+08:00"),
+            "12-13 08:00–23:00",
+        )
+        self.assertEqual(
+            fmt_time_range("2026-12-13T23:00:00+08:00", "2026-12-14T01:00:00+08:00"),
+            "12-13 23:00–12-14 01:00",
+        )
         self.assertEqual(fmt_quantity(0.25, "percent"), "0.2%")
         self.assertEqual(fmt_quantity(64 * 1024**3, "bytes"), "64.0 GiB")
         self.assertEqual(fmt_quantity(2048, "bytesPerSecond"), "2.0 KiB/s")
@@ -768,6 +777,7 @@ class TestQueries(unittest.TestCase):
         summary = next(result for result in response.results if result.title == summary_title)
         self.assertTrue(summary.preview.default_hidden)
         program = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertEqual(program.sub_title, api.tr("history.process.subtitle", pid=4242, range="12-13 08:00–23:00"))
         self.assertEqual(
             [item.text for item in program.tails],
             [
@@ -775,6 +785,22 @@ class TestQueries(unittest.TestCase):
                 api.tr("history.process.tail_gpu_avg", value="3.0%"),
             ],
         )
+        self.assertTrue(program.preview.default_hidden)
+        self.assertIn("**chrome.exe** · PID 4242", program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.cpu", average="9.5%", peak="88.0%"), program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.gpu", value="3.0%"), program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.memory", value="4.0 GiB"), program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.disk", read="1.0 GiB", write="512 MiB"), program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.network", value="2.0 GiB"), program.preview.preview_data)
+        self.assertIn(api.tr("history.process.preview.range", range="12-13 08:00–23:00"), program.preview.preview_data)
+        event = next(
+            result
+            for result in response.results
+            if result.title == api.tr("history.event.high_usage_title", resource=api.tr("resource.cpu"))
+        )
+        self.assertIn("12-13 14:00–14:20", event.sub_title)
+        self.assertNotIn("2026-12-13T14:00:00", event.sub_title)
+        self.assertEqual(event.tails[0].text, api.tr("history.event.peak", peak=97.0, unit="%"))
         self.assertEqual([tool for tool, _ in calls], ["get_history_processes", "find_history_events"])
 
     def test_history_moment(self) -> None:
@@ -926,7 +952,9 @@ class TestQueries(unittest.TestCase):
         memory_action = next(action for action in summary.actions if action.id == "history_sort_disk")
         self.assertEqual(memory_action.name, api.tr("action.history_sort", resource=api.tr("resource.disk")))
         program = next(result for result in response.results if result.title == "chrome.exe")
-        self.assertEqual(program.tails[0].text, api.tr("history.process.tail_memory_peak", value="4.0 GiB"))
+        self.assertEqual(program.sub_title, api.tr("history.process.subtitle", pid=4242, range="12-13 08:00–23:00"))
+        self.assertEqual(program.tails[0].text, api.tr("history.process.tail_memory_peak", value="4.0G"))
+        self.assertEqual(program.tails[0].tooltip, api.tr("history.process.tail_memory_peak", value="4.0 GiB"))
         self.assertEqual(
             program.group,
             api.tr("group.history_top_sorted", resource=api.tr("resource.memory")),
@@ -938,6 +966,10 @@ class TestQueries(unittest.TestCase):
         program = next(result for result in response.results if result.title == "chrome.exe")
         self.assertEqual(
             program.tails[0].text,
+            api.tr("history.process.tail_disk", read="1.0G", write="512M"),
+        )
+        self.assertEqual(
+            program.tails[0].tooltip,
             api.tr("history.process.tail_disk", read="1.0 GiB", write="512 MiB"),
         )
 
@@ -979,10 +1011,27 @@ class TestQueries(unittest.TestCase):
         self.assertNotIn("nic.deadbeef.receive", summary.sub_title)
         self.assertIn("62.5 °C", summary.preview.preview_data)
         self.assertIn("552.2 KiB/s", summary.preview.preview_data)
+        moment_group = api.tr("group.top_processes_at_time")
+        moment_process = next(result for result in response.results if result.group == moment_group)
+        self.assertEqual(moment_process.sub_title, api.tr("history.moment.process.subtitle", pid=4242))
+        self.assertTrue(moment_process.preview.default_hidden)
+        self.assertIn("**chrome.exe** · PID 4242", moment_process.preview.preview_data)
+        self.assertIn(api.tr("history.moment.process.preview.cpu", value="18.2%"), moment_process.preview.preview_data)
+        self.assertIn(api.tr("history.moment.process.preview.gpu", value="4.5%"), moment_process.preview.preview_data)
+        self.assertIn(api.tr("history.moment.process.preview.memory", value="1.5 GiB"), moment_process.preview.preview_data)
+        self.assertIn(
+            api.tr("history.process.preview.disk", read="128 KiB/s", write="64 KiB/s"),
+            moment_process.preview.preview_data,
+        )
+        self.assertIn(
+            api.tr("history.process.preview.network", value="2.0 MiB/s"),
+            moment_process.preview.preview_data,
+        )
         most_group = api.tr("group.history_most_processes")
         most_results = [result for result in response.results if result.group == most_group]
         self.assertEqual([result.title for result in most_results], ["svchost.exe", "chrome.exe"])
         self.assertEqual(most_results[0].sub_title, api.tr("history.moment.most_processes_subtitle", count=85))
+        self.assertEqual(most_results[0].tails, [])
 
     def test_overview_extended_fields(self) -> None:
         plugin, api, _ = make_plugin()
