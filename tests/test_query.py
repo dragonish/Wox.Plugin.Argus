@@ -38,6 +38,7 @@ from src.main import (
     parse_query,
     parse_service_argument,
     parse_trend_argument,
+    split_kibps,
     split_quantity,
     truncate_window_title,
     unit_symbol,
@@ -505,6 +506,10 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(fmt_kibps(318468.2), "311.0 MiB/s")
         self.assertEqual(fmt_kibps(1024**2 * 1.5), "1.5 GiB/s")
         self.assertEqual(fmt_kibps(1024**2 - 0.04), "1.0 GiB/s")
+        self.assertEqual(split_kibps(512), ("512", "KiB/s"))
+        self.assertEqual(split_kibps(2048), ("2.0", "MiB/s"))
+        self.assertEqual(split_kibps(318468.2), ("311.0", "MiB/s"))
+        self.assertEqual(split_kibps(None), ("—", ""))
         self.assertEqual(fmt_mib(None), "—")
         self.assertEqual(fmt_mib_compact(512), "512M")
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
@@ -1311,10 +1316,34 @@ class TestWidgets(unittest.TestCase):
 
         wide = snapshots[1]
         wide_ids = [metric["Id"] for metric in wide["Stats"]]
-        self.assertEqual(wide_ids, ["cpu", "cpu_temp", "cpu_power", "memory", "gpu", "disk", "network", "processes"])
+        self.assertEqual(
+            wide_ids,
+            [
+                "cpu",
+                "cpu_temp",
+                "cpu_power",
+                "memory",
+                "gpu",
+                "disk_read",
+                "disk_write",
+                "network_receive",
+                "network_send",
+                "processes",
+            ],
+        )
         stats_by_id = {metric["Id"]: metric for metric in wide["Stats"]}
         self.assertEqual((stats_by_id["cpu_temp"]["Value"], stats_by_id["cpu_temp"]["Unit"]), ("55.0", "°C"))
         self.assertEqual((stats_by_id["cpu_power"]["Value"], stats_by_id["cpu_power"]["Unit"]), ("65.0", "W"))
+        self.assertEqual((stats_by_id["disk_read"]["Value"], stats_by_id["disk_read"]["Unit"]), ("2.0", "MiB/s"))
+        self.assertEqual((stats_by_id["disk_write"]["Value"], stats_by_id["disk_write"]["Unit"]), ("1.0", "MiB/s"))
+        self.assertEqual((stats_by_id["network_receive"]["Value"], stats_by_id["network_receive"]["Unit"]), ("5.0", "MiB/s"))
+        self.assertEqual((stats_by_id["network_send"]["Value"], stats_by_id["network_send"]["Unit"]), ("640", "KiB/s"))
+        self.assertEqual(stats_by_id["disk_read"]["Label"], api.tr("widget.stats.disk_read"))
+        self.assertEqual(stats_by_id["disk_write"]["Label"], api.tr("widget.stats.disk_write"))
+        self.assertEqual(stats_by_id["network_receive"]["Label"], api.tr("widget.stats.network_receive"))
+        self.assertEqual(stats_by_id["network_send"]["Label"], api.tr("widget.stats.network_send"))
+        self.assertEqual(stats_by_id["disk_read"]["ActionIds"], stats_by_id["disk_write"]["ActionIds"])
+        self.assertEqual(stats_by_id["network_receive"]["ActionIds"], stats_by_id["network_send"]["ActionIds"])
         wide_actions = {action["Id"] for action in wide["Actions"]}
         for metric in wide["Stats"]:
             for action_id in metric.get("ActionIds") or []:
@@ -1322,7 +1351,10 @@ class TestWidgets(unittest.TestCase):
         self.assertTrue(set(wide["CardActionIds"]).issubset(wide_actions))
 
         narrow = snapshots[2]
-        self.assertEqual([metric["Id"] for metric in narrow["Stats"]], ["cpu", "memory", "gpu", "disk", "network"])
+        self.assertEqual(
+            [metric["Id"] for metric in narrow["Stats"]],
+            ["cpu", "memory", "gpu", "disk_read", "disk_write", "network_receive", "network_send"],
+        )
 
         missing = snapshots[3]
         self.assertIn("Error", missing)

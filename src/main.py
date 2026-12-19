@@ -204,7 +204,7 @@ WIDGET_PROCESS_SORTS = {
     "network": ("network", "net"),
 }
 WIDGET_HISTORY_RANGES = ("1h", "24h", "7d", "30d")
-WIDGET_STATS_CORE_IDS = ("cpu", "memory", "gpu", "disk", "network")
+WIDGET_STATS_CORE_IDS = ("cpu", "memory", "gpu", "disk_read", "disk_write", "network_receive", "network_send")
 
 ERROR_MESSAGE_KEYS = {
     "connection_lost": "error.connection_lost",
@@ -601,6 +601,15 @@ def fmt_kibps(value: Any) -> str:
     if number is None:
         return "—"
     return _format_scaled(number, _KIBPS_UNITS, base_decimals=0, scaled_decimals=1)
+
+
+def split_kibps(value: Any) -> tuple[str, str]:
+    """Split a formatted KiB/s reading such as '2.0 MiB/s' into value and unit parts."""
+    text = fmt_kibps(value)
+    number_text, separator, unit_text = text.rpartition(" ")
+    if separator:
+        return number_text, unit_text
+    return text, ""
 
 
 def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
@@ -1461,17 +1470,27 @@ class ArgusPlugin(Plugin):
         disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
         disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
         disk_action = widget_query_id("argus disk")
+        disk_read_label = await tr.text("widget.stats.disk_read")
+        disk_read_value, disk_read_unit = split_kibps(disk_read)
         metrics.append(
             {
-                "Id": "disk",
-                "Label": await tr.text("resource.disk"),
-                "Value": fmt_pair(
-                    disk_read,
-                    disk_write,
-                    await tr.text("label.read"),
-                    await tr.text("label.write"),
-                ),
-                "Tooltip": await tr.text("resource.disk"),
+                "Id": "disk_read",
+                "Label": disk_read_label,
+                "Value": disk_read_value,
+                "Unit": disk_read_unit,
+                "Tooltip": f"{disk_read_label} · {fmt_kibps(disk_read)}",
+                "ActionIds": [disk_action],
+            }
+        )
+        disk_write_label = await tr.text("widget.stats.disk_write")
+        disk_write_value, disk_write_unit = split_kibps(disk_write)
+        metrics.append(
+            {
+                "Id": "disk_write",
+                "Label": disk_write_label,
+                "Value": disk_write_value,
+                "Unit": disk_write_unit,
+                "Tooltip": f"{disk_write_label} · {fmt_kibps(disk_write)}",
                 "ActionIds": [disk_action],
             }
         )
@@ -1480,17 +1499,27 @@ class ArgusPlugin(Plugin):
         net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
         net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
         network_action = widget_query_id("argus net")
+        network_receive_label = await tr.text("widget.stats.network_receive")
+        network_receive_value, network_receive_unit = split_kibps(net_rx)
         metrics.append(
             {
-                "Id": "network",
-                "Label": await tr.text("resource.network"),
-                "Value": fmt_pair(
-                    net_rx,
-                    net_tx,
-                    await tr.text("label.receive"),
-                    await tr.text("label.send"),
-                ),
-                "Tooltip": await tr.text("resource.network"),
+                "Id": "network_receive",
+                "Label": network_receive_label,
+                "Value": network_receive_value,
+                "Unit": network_receive_unit,
+                "Tooltip": f"{network_receive_label} · {fmt_kibps(net_rx)}",
+                "ActionIds": [network_action],
+            }
+        )
+        network_send_label = await tr.text("widget.stats.network_send")
+        network_send_value, network_send_unit = split_kibps(net_tx)
+        metrics.append(
+            {
+                "Id": "network_send",
+                "Label": network_send_label,
+                "Value": network_send_value,
+                "Unit": network_send_unit,
+                "Tooltip": f"{network_send_label} · {fmt_kibps(net_tx)}",
                 "ActionIds": [network_action],
             }
         )
