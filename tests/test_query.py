@@ -39,6 +39,7 @@ from src.main import (
     parse_service_argument,
     parse_trend_argument,
     split_kibps,
+    split_mib,
     split_quantity,
     truncate_window_title,
     unit_symbol,
@@ -510,6 +511,9 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(split_kibps(2048), ("2.0", "MiB/s"))
         self.assertEqual(split_kibps(318468.2), ("311.0", "MiB/s"))
         self.assertEqual(split_kibps(None), ("—", ""))
+        self.assertEqual(split_mib(4096), ("4.0", "GiB"))
+        self.assertEqual(split_mib(512), ("512", "MiB"))
+        self.assertEqual(split_mib(None), ("—", ""))
         self.assertEqual(fmt_mib(None), "—")
         self.assertEqual(fmt_mib_compact(512), "512M")
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
@@ -1269,6 +1273,39 @@ class TestWidgets(unittest.TestCase):
             [setting["Value"]["Key"] for setting in widgets["argus-history"]["SettingDefinitions"]],
             ["range", "metric"],
         )
+        stats_settings = {setting["Value"]["Key"]: setting["Value"] for setting in widgets["argus-stats"]["SettingDefinitions"]}
+        self.assertEqual(list(stats_settings), ["metrics", "limit", "order"])
+        self.assertTrue(stats_settings["metrics"]["IsMulti"])
+        self.assertEqual(
+            stats_settings["metrics"]["DefaultValue"],
+            "cpu,cpu_temp,cpu_power,memory,gpu,gpu_temp,gpu_power,disk_read,disk_write,network_receive,network_send,processes",
+        )
+        self.assertEqual(
+            [option["Value"] for option in stats_settings["metrics"]["Options"]],
+            [
+                "cpu",
+                "cpu_temp",
+                "cpu_power",
+                "cpu_clock",
+                "memory",
+                "memory_available",
+                "gpu",
+                "gpu_temp",
+                "gpu_power",
+                "gpu_vram",
+                "disk_read",
+                "disk_write",
+                "network_receive",
+                "network_send",
+                "processes",
+                "threads",
+                "handles",
+                "uptime",
+            ],
+        )
+        self.assertEqual(stats_settings["limit"]["DefaultValue"], "12")
+        self.assertEqual([option["Value"] for option in stats_settings["limit"]["Options"]], ["4", "6", "8", "10", "12"])
+        self.assertEqual(stats_settings["order"]["DefaultValue"], "")
         en = manifest["I18n"]["en_US"]
         zh = manifest["I18n"]["zh_CN"]
         self.assertEqual(set(en), set(zh))
@@ -1324,6 +1361,8 @@ class TestWidgets(unittest.TestCase):
                 "cpu_power",
                 "memory",
                 "gpu",
+                "gpu_temp",
+                "gpu_power",
                 "disk_read",
                 "disk_write",
                 "network_receive",
@@ -1334,6 +1373,8 @@ class TestWidgets(unittest.TestCase):
         stats_by_id = {metric["Id"]: metric for metric in wide["Stats"]}
         self.assertEqual((stats_by_id["cpu_temp"]["Value"], stats_by_id["cpu_temp"]["Unit"]), ("55.0", "°C"))
         self.assertEqual((stats_by_id["cpu_power"]["Value"], stats_by_id["cpu_power"]["Unit"]), ("65.0", "W"))
+        self.assertEqual((stats_by_id["gpu_temp"]["Value"], stats_by_id["gpu_temp"]["Unit"]), ("48.0", "°C"))
+        self.assertEqual((stats_by_id["gpu_power"]["Value"], stats_by_id["gpu_power"]["Unit"]), ("90.0", "W"))
         self.assertEqual((stats_by_id["disk_read"]["Value"], stats_by_id["disk_read"]["Unit"]), ("2.0", "MiB/s"))
         self.assertEqual((stats_by_id["disk_write"]["Value"], stats_by_id["disk_write"]["Unit"]), ("1.0", "MiB/s"))
         self.assertEqual((stats_by_id["network_receive"]["Value"], stats_by_id["network_receive"]["Unit"]), ("5.0", "MiB/s"))
@@ -1351,14 +1392,157 @@ class TestWidgets(unittest.TestCase):
         self.assertTrue(set(wide["CardActionIds"]).issubset(wide_actions))
 
         narrow = snapshots[2]
-        self.assertEqual(
-            [metric["Id"] for metric in narrow["Stats"]],
-            ["cpu", "memory", "gpu", "disk_read", "disk_write", "network_receive", "network_send"],
-        )
+        self.assertEqual([metric["Id"] for metric in narrow["Stats"]], wide_ids)
 
         missing = snapshots[3]
         self.assertIn("Error", missing)
         self.assertEqual(missing["Title"], api.tr("widget.unknown"))
+
+    def test_stats_snapshot_settings_and_new_metrics(self) -> None:
+        plugin, api, _calls = make_plugin()
+        result = self._snapshots(
+            plugin,
+            [
+                {
+                    "InstanceId": "new",
+                    "WidgetId": "argus-stats",
+                    "Settings": {
+                        "metrics": "cpu_clock,memory_available,gpu_vram,threads,handles,uptime,gpu_temp,gpu_power",
+                        "order": "uptime, cpu_clock, gpu_temp",
+                        "limit": "12",
+                    },
+                },
+                {
+                    "InstanceId": "limit",
+                    "WidgetId": "argus-stats",
+                    "Settings": {
+                        "metrics": "all",
+                        "order": "cpu,cpu_temp,cpu_power,cpu_clock,memory,memory_available,gpu,gpu_temp,gpu_power,gpu_vram,disk_read,disk_write",
+                        "limit": "4",
+                    },
+                },
+                {
+                    "InstanceId": "bad",
+                    "WidgetId": "argus-stats",
+                    "Settings": {"metrics": "bogus", "order": "bogus", "limit": "nope"},
+                },
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+
+        new_snapshot = snapshots["new"]
+        new_ids = [metric["Id"] for metric in new_snapshot["Stats"]]
+        self.assertEqual(
+            new_ids,
+            ["uptime", "cpu_clock", "gpu_temp", "memory_available", "gpu_power", "gpu_vram", "threads", "handles"],
+        )
+        new_by_id = {metric["Id"]: metric for metric in new_snapshot["Stats"]}
+        self.assertEqual((new_by_id["uptime"]["Value"], new_by_id["uptime"].get("Unit")), ("1.1 d", None))
+        self.assertEqual(new_by_id["uptime"]["Label"], api.tr("widget.stats.uptime"))
+        self.assertIn("1.1 d", new_by_id["uptime"]["Tooltip"])
+        self.assertEqual((new_by_id["cpu_clock"]["Value"], new_by_id["cpu_clock"]["Unit"]), ("4.6", "GHz"))
+        self.assertEqual(new_by_id["cpu_clock"]["Label"], api.tr("widget.stats.cpu_clock"))
+        self.assertEqual((new_by_id["gpu_temp"]["Value"], new_by_id["gpu_temp"]["Unit"]), ("48.0", "°C"))
+        self.assertEqual((new_by_id["gpu_power"]["Value"], new_by_id["gpu_power"]["Unit"]), ("90.0", "W"))
+        self.assertEqual((new_by_id["memory_available"]["Value"], new_by_id["memory_available"]["Unit"]), ("32.0", "GiB"))
+        self.assertEqual(new_by_id["memory_available"]["Label"], api.tr("widget.stats.memory_available"))
+        self.assertEqual((new_by_id["gpu_vram"]["Value"], new_by_id["gpu_vram"]["Unit"]), ("4.0", "GiB"))
+        self.assertEqual(new_by_id["gpu_vram"]["Label"], api.tr("widget.stats.gpu_vram"))
+        self.assertIn("4.0 GiB / 12.0 GiB", new_by_id["gpu_vram"]["Tooltip"])
+        self.assertEqual(new_by_id["threads"]["Value"], "5400")
+        self.assertEqual(new_by_id["handles"]["Value"], "180000")
+        self.assertEqual(new_by_id["threads"]["Label"], api.tr("widget.stats.threads"))
+        self.assertEqual(new_by_id["handles"]["Label"], api.tr("widget.stats.handles"))
+        new_actions = {action["Id"] for action in new_snapshot["Actions"]}
+        for metric in new_snapshot["Stats"]:
+            for action_id in metric.get("ActionIds") or []:
+                self.assertIn(action_id, new_actions)
+        self.assertIn("open_query:argus cpu", new_by_id["cpu_clock"]["ActionIds"])
+        self.assertIn("open_query:argus gpu", new_by_id["gpu_temp"]["ActionIds"])
+        self.assertIn("open_query:argus mem", new_by_id["memory_available"]["ActionIds"])
+        self.assertTrue(set(new_snapshot["CardActionIds"]).issubset(new_actions))
+
+        limit_snapshot = snapshots["limit"]
+        self.assertEqual([metric["Id"] for metric in limit_snapshot["Stats"]], ["cpu", "cpu_temp", "cpu_power", "cpu_clock"])
+
+        bad_snapshot = snapshots["bad"]
+        self.assertEqual(
+            [metric["Id"] for metric in bad_snapshot["Stats"]],
+            [
+                "cpu",
+                "cpu_temp",
+                "cpu_power",
+                "memory",
+                "gpu",
+                "gpu_temp",
+                "gpu_power",
+                "disk_read",
+                "disk_write",
+                "network_receive",
+                "network_send",
+                "processes",
+            ],
+        )
+
+    def test_stats_snapshot_hides_missing_and_expands_multiple_gpus(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def partial_overview(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_overview":
+                return {
+                    **OVERVIEW,
+                    "cpu": {
+                        key: value
+                        for key, value in OVERVIEW["cpu"].items()
+                        if key not in ("packageCelsius", "packageWatts", "clockMHz")
+                    },
+                    "memory": {key: value for key, value in OVERVIEW["memory"].items() if key != "availableMiB"},
+                    "gpus": [
+                        {"name": "RTX 4070", "usagePercent": 12.0, "dedicatedTotalMiB": 12288},
+                        {
+                            "name": "iGPU",
+                            "usagePercent": 5.0,
+                            "dedicatedUsedMiB": 512,
+                            "dedicatedTotalMiB": 1024,
+                            "celsius": 40.0,
+                            "watts": 10.0,
+                        },
+                    ],
+                    "processes": {"count": 320},
+                    "uptimeHours": None,
+                }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = partial_overview
+        result = self._snapshots(
+            plugin,
+            [
+                {
+                    "InstanceId": "partial",
+                    "WidgetId": "argus-stats",
+                    "Settings": {
+                        "metrics": (
+                            "cpu,cpu_temp,cpu_power,cpu_clock,memory,memory_available,"
+                            "gpu,gpu_temp,gpu_power,gpu_vram,threads,handles,uptime"
+                        ),
+                        "order": "",
+                        "limit": "12",
+                    },
+                }
+            ],
+        )
+        snapshot = result["Snapshots"][0]
+        ids = [metric["Id"] for metric in snapshot["Stats"]]
+        self.assertEqual(ids, ["cpu", "memory", "gpu", "gpu_1", "gpu_temp_1", "gpu_power_1", "gpu_vram_1"])
+        by_id = {metric["Id"]: metric for metric in snapshot["Stats"]}
+        self.assertEqual(by_id["gpu_temp_1"]["Label"], f"{api.tr('widget.stats.gpu_temp')} 2")
+        self.assertEqual((by_id["gpu_temp_1"]["Value"], by_id["gpu_temp_1"]["Unit"]), ("40.0", "°C"))
+        self.assertIn("iGPU", by_id["gpu_temp_1"]["Tooltip"])
+        self.assertEqual((by_id["gpu_power_1"]["Value"], by_id["gpu_power_1"]["Unit"]), ("10.0", "W"))
+        self.assertEqual((by_id["gpu_vram_1"]["Value"], by_id["gpu_vram_1"]["Unit"]), ("512", "MiB"))
+        self.assertIn("512 MiB / 1.0 GiB", by_id["gpu_vram_1"]["Tooltip"])
 
     def test_processes_snapshot_settings(self) -> None:
         plugin, api, calls = make_plugin()

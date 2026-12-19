@@ -204,7 +204,41 @@ WIDGET_PROCESS_SORTS = {
     "network": ("network", "net"),
 }
 WIDGET_HISTORY_RANGES = ("1h", "24h", "7d", "30d")
-WIDGET_STATS_CORE_IDS = ("cpu", "memory", "gpu", "disk_read", "disk_write", "network_receive", "network_send")
+WIDGET_STATS_METRIC_ORDER = (
+    "cpu",
+    "cpu_temp",
+    "cpu_power",
+    "cpu_clock",
+    "memory",
+    "memory_available",
+    "gpu",
+    "gpu_temp",
+    "gpu_power",
+    "gpu_vram",
+    "disk_read",
+    "disk_write",
+    "network_receive",
+    "network_send",
+    "processes",
+    "threads",
+    "handles",
+    "uptime",
+)
+WIDGET_STATS_DEFAULT_METRICS = (
+    "cpu",
+    "cpu_temp",
+    "cpu_power",
+    "memory",
+    "gpu",
+    "gpu_temp",
+    "gpu_power",
+    "disk_read",
+    "disk_write",
+    "network_receive",
+    "network_send",
+    "processes",
+)
+WIDGET_STATS_DEFAULT_LIMIT = 12
 
 ERROR_MESSAGE_KEYS = {
     "connection_lost": "error.connection_lost",
@@ -603,13 +637,21 @@ def fmt_kibps(value: Any) -> str:
     return _format_scaled(number, _KIBPS_UNITS, base_decimals=0, scaled_decimals=1)
 
 
-def split_kibps(value: Any) -> tuple[str, str]:
-    """Split a formatted KiB/s reading such as '2.0 MiB/s' into value and unit parts."""
-    text = fmt_kibps(value)
+def _split_formatted_value(text: str) -> tuple[str, str]:
     number_text, separator, unit_text = text.rpartition(" ")
     if separator:
         return number_text, unit_text
     return text, ""
+
+
+def split_kibps(value: Any) -> tuple[str, str]:
+    """Split a formatted KiB/s reading such as '2.0 MiB/s' into value and unit parts."""
+    return _split_formatted_value(fmt_kibps(value))
+
+
+def split_mib(value: Any) -> tuple[str, str]:
+    """Split a formatted MiB reading such as '4.0 GiB' into value and unit parts."""
+    return _split_formatted_value(fmt_mib(value))
 
 
 def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
@@ -1364,15 +1406,49 @@ class ArgusPlugin(Plugin):
             "UpdatedAtMs": int(time.time() * 1000),
         }
 
+    def _widget_stats_settings(self, settings: dict[str, Any]) -> list[str]:
+        valid = set(WIDGET_STATS_METRIC_ORDER)
+        raw_metrics = settings.get("metrics")
+        if raw_metrics is None or not str(raw_metrics).strip():
+            selected = set(WIDGET_STATS_DEFAULT_METRICS)
+        else:
+            tokens = [token for token in re.split(r"[,\s]+", str(raw_metrics).lower()) if token]
+            if "all" in tokens:
+                selected = set(valid)
+            else:
+                selected = {token for token in tokens if token in valid}
+            if not selected:
+                selected = set(WIDGET_STATS_DEFAULT_METRICS)
+
+        ordered: list[str] = []
+        raw_order = str(settings.get("order") or "")
+        for token in re.split(r"[,\s]+", raw_order.lower()):
+            if token in selected and token not in ordered:
+                ordered.append(token)
+        for metric_id in WIDGET_STATS_METRIC_ORDER:
+            if metric_id in selected and metric_id not in ordered:
+                ordered.append(metric_id)
+
+        raw_limit = str(settings.get("limit") or str(WIDGET_STATS_DEFAULT_LIMIT)).strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = WIDGET_STATS_DEFAULT_LIMIT
+        limit = max(1, min(WIDGET_STATS_DEFAULT_LIMIT, limit))
+        return ordered[:limit]
+
     async def _widget_stats_snapshot(
         self,
         ctx: Context,
         tr: Translator,
         instance_id: str,
-        width: int,
+        settings: dict[str, Any],
     ) -> WidgetSnapshot:
         overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
-        metrics: list[WidgetMetric] = []
+        metrics_by_key: dict[str, list[WidgetMetric]] = {}
+
+        def add_metric(metric_key: str, metric: WidgetMetric) -> None:
+            metrics_by_key.setdefault(metric_key, []).append(metric)
 
         cpu = overview.get("cpu") or {}
         cpu_usage = _num(cpu.get("usagePercent"))
@@ -1382,7 +1458,8 @@ class ArgusPlugin(Plugin):
         if cpu.get("clockMHz"):
             cpu_details.append(fmt_quantity(cpu.get("clockMHz"), "megahertz"))
         cpu_action = widget_query_id("argus cpu")
-        metrics.append(
+        add_metric(
+            "cpu",
             {
                 "Id": "cpu",
                 "Label": await tr.text("resource.cpu"),
@@ -1395,35 +1472,56 @@ class ArgusPlugin(Plugin):
                     logical=cpu.get("logicalProcessors") or "—",
                 ),
                 "ActionIds": [cpu_action],
-            }
+            },
         )
         if cpu.get("packageCelsius") is not None:
             cpu_temp_value, cpu_temp_unit = split_quantity(cpu.get("packageCelsius"), "celsius")
-            metrics.append(
+            cpu_temp_label = await tr.text("widget.stats.cpu_temp")
+            add_metric(
+                "cpu_temp",
                 {
                     "Id": "cpu_temp",
-                    "Label": await tr.text("widget.stats.cpu_temp"),
+                    "Label": cpu_temp_label,
                     "Value": cpu_temp_value,
                     "Unit": cpu_temp_unit,
-                    "Tooltip": await tr.text("widget.stats.cpu_temp"),
-                }
+                    "Tooltip": f"{cpu_temp_label} · {fmt_quantity(cpu.get('packageCelsius'), 'celsius')}",
+                    "ActionIds": [cpu_action],
+                },
             )
         if cpu.get("packageWatts") is not None:
             cpu_power_value, cpu_power_unit = split_quantity(cpu.get("packageWatts"), "watts")
-            metrics.append(
+            cpu_power_label = await tr.text("widget.stats.cpu_power")
+            add_metric(
+                "cpu_power",
                 {
                     "Id": "cpu_power",
-                    "Label": await tr.text("widget.stats.cpu_power"),
+                    "Label": cpu_power_label,
                     "Value": cpu_power_value,
                     "Unit": cpu_power_unit,
-                    "Tooltip": await tr.text("widget.stats.cpu_power"),
-                }
+                    "Tooltip": f"{cpu_power_label} · {fmt_quantity(cpu.get('packageWatts'), 'watts')}",
+                    "ActionIds": [cpu_action],
+                },
+            )
+        if cpu.get("clockMHz"):
+            cpu_clock_value, cpu_clock_unit = split_quantity(cpu.get("clockMHz"), "megahertz")
+            cpu_clock_label = await tr.text("widget.stats.cpu_clock")
+            add_metric(
+                "cpu_clock",
+                {
+                    "Id": "cpu_clock",
+                    "Label": cpu_clock_label,
+                    "Value": cpu_clock_value,
+                    "Unit": cpu_clock_unit,
+                    "Tooltip": f"{cpu_clock_label} · {fmt_quantity(cpu.get('clockMHz'), 'megahertz')}",
+                    "ActionIds": [cpu_action],
+                },
             )
 
         memory = overview.get("memory") or {}
         memory_usage = _num(memory.get("usedPercent"))
         memory_action = widget_query_id("argus mem")
-        metrics.append(
+        add_metric(
+            "memory",
             {
                 "Id": "memory",
                 "Label": await tr.text("resource.memory"),
@@ -1439,19 +1537,37 @@ class ArgusPlugin(Plugin):
                     commit_limit=fmt_mib(memory.get("commitLimitMiB")),
                 ),
                 "ActionIds": [memory_action],
-            }
+            },
         )
-
-        gpu_action = widget_query_id("argus gpu")
-        gpu_index = 0
-        for gpu in overview.get("gpus") or []:
-            if not isinstance(gpu, dict):
-                continue
-            gpu_usage = _num(gpu.get("usagePercent"))
-            metrics.append(
+        available_mib = _num(memory.get("availableMiB"))
+        if available_mib is not None:
+            memory_available_value, memory_available_unit = split_mib(available_mib)
+            memory_available_label = await tr.text("widget.stats.memory_available")
+            add_metric(
+                "memory_available",
                 {
-                    "Id": "gpu" if gpu_index == 0 else f"gpu_{gpu_index}",
-                    "Label": str(gpu.get("name") or await tr.text("resource.gpu")),
+                    "Id": "memory_available",
+                    "Label": memory_available_label,
+                    "Value": memory_available_value,
+                    "Unit": memory_available_unit,
+                    "Tooltip": f"{memory_available_label} · {fmt_mib(available_mib)}",
+                    "ActionIds": [memory_action],
+                },
+            )
+
+        gpus = [gpu for gpu in overview.get("gpus") or [] if isinstance(gpu, dict)]
+        gpu_action = widget_query_id("argus gpu")
+        multiple_gpus = len(gpus) > 1
+        for gpu_index, gpu in enumerate(gpus):
+            id_suffix = "" if gpu_index == 0 else f"_{gpu_index}"
+            label_suffix = f" {gpu_index + 1}" if multiple_gpus else ""
+            gpu_name = str(gpu.get("name") or await tr.text("resource.gpu"))
+            gpu_usage = _num(gpu.get("usagePercent"))
+            add_metric(
+                "gpu",
+                {
+                    "Id": f"gpu{id_suffix}",
+                    "Label": gpu_name,
                     "Value": fmt_percent_value(gpu_usage),
                     "Unit": "%",
                     "Subtitle": f"{fmt_mib(gpu.get('dedicatedUsedMiB'))} / {fmt_mib(gpu.get('dedicatedTotalMiB'))}",
@@ -1462,9 +1578,60 @@ class ArgusPlugin(Plugin):
                         shared=fmt_mib(gpu.get("sharedUsedMiB")),
                     ),
                     "ActionIds": [gpu_action],
-                }
+                },
             )
-            gpu_index += 1
+            gpu_celsius = _num(gpu.get("celsius"))
+            if gpu_celsius is not None:
+                gpu_temp_value, gpu_temp_unit = split_quantity(gpu_celsius, "celsius")
+                gpu_temp_label = await tr.text("widget.stats.gpu_temp")
+                gpu_temp_label += label_suffix
+                add_metric(
+                    "gpu_temp",
+                    {
+                        "Id": f"gpu_temp{id_suffix}",
+                        "Label": gpu_temp_label,
+                        "Value": gpu_temp_value,
+                        "Unit": gpu_temp_unit,
+                        "Tooltip": f"{gpu_name} · {gpu_temp_label} · {fmt_quantity(gpu_celsius, 'celsius')}",
+                        "ActionIds": [gpu_action],
+                    },
+                )
+            gpu_watts = _num(gpu.get("watts"))
+            if gpu_watts is not None:
+                gpu_power_value, gpu_power_unit = split_quantity(gpu_watts, "watts")
+                gpu_power_label = await tr.text("widget.stats.gpu_power")
+                gpu_power_label += label_suffix
+                add_metric(
+                    "gpu_power",
+                    {
+                        "Id": f"gpu_power{id_suffix}",
+                        "Label": gpu_power_label,
+                        "Value": gpu_power_value,
+                        "Unit": gpu_power_unit,
+                        "Tooltip": f"{gpu_name} · {gpu_power_label} · {fmt_quantity(gpu_watts, 'watts')}",
+                        "ActionIds": [gpu_action],
+                    },
+                )
+            gpu_used_mib = _num(gpu.get("dedicatedUsedMiB"))
+            if gpu_used_mib is not None:
+                gpu_vram_value, gpu_vram_unit = split_mib(gpu_used_mib)
+                gpu_vram_label = await tr.text("widget.stats.gpu_vram")
+                gpu_vram_label += label_suffix
+                gpu_total_mib = _num(gpu.get("dedicatedTotalMiB"))
+                vram_detail = fmt_mib(gpu_used_mib)
+                if gpu_total_mib is not None:
+                    vram_detail = f"{vram_detail} / {fmt_mib(gpu_total_mib)}"
+                add_metric(
+                    "gpu_vram",
+                    {
+                        "Id": f"gpu_vram{id_suffix}",
+                        "Label": gpu_vram_label,
+                        "Value": gpu_vram_value,
+                        "Unit": gpu_vram_unit,
+                        "Tooltip": f"{gpu_name} · {gpu_vram_label} · {vram_detail}",
+                        "ActionIds": [gpu_action],
+                    },
+                )
 
         disks = [d for d in overview.get("disks") or [] if isinstance(d, dict)]
         disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
@@ -1472,7 +1639,8 @@ class ArgusPlugin(Plugin):
         disk_action = widget_query_id("argus disk")
         disk_read_label = await tr.text("widget.stats.disk_read")
         disk_read_value, disk_read_unit = split_kibps(disk_read)
-        metrics.append(
+        add_metric(
+            "disk_read",
             {
                 "Id": "disk_read",
                 "Label": disk_read_label,
@@ -1480,11 +1648,12 @@ class ArgusPlugin(Plugin):
                 "Unit": disk_read_unit,
                 "Tooltip": f"{disk_read_label} · {fmt_kibps(disk_read)}",
                 "ActionIds": [disk_action],
-            }
+            },
         )
         disk_write_label = await tr.text("widget.stats.disk_write")
         disk_write_value, disk_write_unit = split_kibps(disk_write)
-        metrics.append(
+        add_metric(
+            "disk_write",
             {
                 "Id": "disk_write",
                 "Label": disk_write_label,
@@ -1492,7 +1661,7 @@ class ArgusPlugin(Plugin):
                 "Unit": disk_write_unit,
                 "Tooltip": f"{disk_write_label} · {fmt_kibps(disk_write)}",
                 "ActionIds": [disk_action],
-            }
+            },
         )
 
         adapters = [n for n in overview.get("networkAdapters") or [] if isinstance(n, dict)]
@@ -1501,7 +1670,8 @@ class ArgusPlugin(Plugin):
         network_action = widget_query_id("argus net")
         network_receive_label = await tr.text("widget.stats.network_receive")
         network_receive_value, network_receive_unit = split_kibps(net_rx)
-        metrics.append(
+        add_metric(
+            "network_receive",
             {
                 "Id": "network_receive",
                 "Label": network_receive_label,
@@ -1509,11 +1679,12 @@ class ArgusPlugin(Plugin):
                 "Unit": network_receive_unit,
                 "Tooltip": f"{network_receive_label} · {fmt_kibps(net_rx)}",
                 "ActionIds": [network_action],
-            }
+            },
         )
         network_send_label = await tr.text("widget.stats.network_send")
         network_send_value, network_send_unit = split_kibps(net_tx)
-        metrics.append(
+        add_metric(
+            "network_send",
             {
                 "Id": "network_send",
                 "Label": network_send_label,
@@ -1521,21 +1692,62 @@ class ArgusPlugin(Plugin):
                 "Unit": network_send_unit,
                 "Tooltip": f"{network_send_label} · {fmt_kibps(net_tx)}",
                 "ActionIds": [network_action],
-            }
+            },
         )
 
         processes = overview.get("processes") or {}
-        metrics.append(
+        add_metric(
+            "processes",
             {
                 "Id": "processes",
                 "Label": await tr.text("widget.stats.processes"),
                 "Value": str(processes.get("count") or "—"),
                 "Tooltip": await tr.text("overview.processes.title", count=processes.get("count") or "—"),
-            }
+            },
         )
+        threads = _num(processes.get("threads"))
+        if threads is not None:
+            threads_label = await tr.text("widget.stats.threads")
+            threads_value = f"{threads:.0f}"
+            add_metric(
+                "threads",
+                {
+                    "Id": "threads",
+                    "Label": threads_label,
+                    "Value": threads_value,
+                    "Tooltip": f"{threads_label} · {threads_value}",
+                },
+            )
+        handles = _num(processes.get("handles"))
+        if handles is not None:
+            handles_label = await tr.text("widget.stats.handles")
+            handles_value = f"{handles:.0f}"
+            add_metric(
+                "handles",
+                {
+                    "Id": "handles",
+                    "Label": handles_label,
+                    "Value": handles_value,
+                    "Tooltip": f"{handles_label} · {handles_value}",
+                },
+            )
+        uptime_hours = _num(overview.get("uptimeHours"))
+        if uptime_hours is not None:
+            uptime_label = await tr.text("widget.stats.uptime")
+            uptime_text = await format_duration_text(tr, uptime_hours * 3600)
+            add_metric(
+                "uptime",
+                {
+                    "Id": "uptime",
+                    "Label": uptime_label,
+                    "Value": uptime_text,
+                    "Tooltip": f"{uptime_label} · {uptime_text}",
+                },
+            )
 
-        if 0 < width <= 4:
-            metrics = [metric for metric in metrics if str(metric.get("Id") or "") in WIDGET_STATS_CORE_IDS]
+        metrics: list[WidgetMetric] = []
+        for metric_key in self._widget_stats_settings(settings):
+            metrics.extend(metrics_by_key.get(metric_key, []))
 
         actions: list[WidgetAction] = []
         open_action = await self._widget_open_argus_action(ctx)
@@ -1766,7 +1978,7 @@ class ArgusPlugin(Plugin):
                 if widget_id == WIDGET_OVERVIEW_ID:
                     snapshot = await self._widget_overview_snapshot(ctx, tr, instance_id)
                 elif widget_id == WIDGET_STATS_ID:
-                    snapshot = await self._widget_stats_snapshot(ctx, tr, instance_id, int(instance.get("Width") or 0))
+                    snapshot = await self._widget_stats_snapshot(ctx, tr, instance_id, settings)
                 elif widget_id == WIDGET_PROCESSES_ID:
                     snapshot = await self._widget_processes_snapshot(ctx, tr, instance_id, settings)
                 elif widget_id == WIDGET_HISTORY_ID:

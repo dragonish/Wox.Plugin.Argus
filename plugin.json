@@ -89,7 +89,138 @@
             "Template": "stats",
             "Title": "i18n:widget_stats_name",
             "TitleIcon": "relative:images/app.svg",
-            "RefreshIntervalSeconds": 10
+            "RefreshIntervalSeconds": 10,
+            "SettingDefinitions": [
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "metrics",
+                        "Label": "i18n:widget_setting_stats_metrics",
+                        "DefaultValue": "cpu,cpu_temp,cpu_power,memory,gpu,gpu_temp,gpu_power,disk_read,disk_write,network_receive,network_send,processes",
+                        "Tooltip": "i18n:widget_setting_stats_metrics_tooltip",
+                        "IsMulti": true,
+                        "Options": [
+                            {
+                                "Label": "i18n:widget_stats_metric_cpu",
+                                "Value": "cpu"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_cpu_temp",
+                                "Value": "cpu_temp"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_cpu_power",
+                                "Value": "cpu_power"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_cpu_clock",
+                                "Value": "cpu_clock"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_memory",
+                                "Value": "memory"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_memory_available",
+                                "Value": "memory_available"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_gpu",
+                                "Value": "gpu"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_gpu_temp",
+                                "Value": "gpu_temp"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_gpu_power",
+                                "Value": "gpu_power"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_gpu_vram",
+                                "Value": "gpu_vram"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_disk_read",
+                                "Value": "disk_read"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_disk_write",
+                                "Value": "disk_write"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_network_receive",
+                                "Value": "network_receive"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_network_send",
+                                "Value": "network_send"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_processes",
+                                "Value": "processes"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_threads",
+                                "Value": "threads"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_handles",
+                                "Value": "handles"
+                            },
+                            {
+                                "Label": "i18n:widget_stats_metric_uptime",
+                                "Value": "uptime"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "Type": "select",
+                    "Value": {
+                        "Key": "limit",
+                        "Label": "i18n:widget_setting_stats_limit",
+                        "DefaultValue": "12",
+                        "Tooltip": "i18n:widget_setting_stats_limit_tooltip",
+                        "IsMulti": false,
+                        "Options": [
+                            {
+                                "Label": "4",
+                                "Value": "4"
+                            },
+                            {
+                                "Label": "6",
+                                "Value": "6"
+                            },
+                            {
+                                "Label": "8",
+                                "Value": "8"
+                            },
+                            {
+                                "Label": "10",
+                                "Value": "10"
+                            },
+                            {
+                                "Label": "12",
+                                "Value": "12"
+                            }
+                        ]
+                    }
+                },
+                {
+                    "Type": "textbox",
+                    "Value": {
+                        "Key": "order",
+                        "Label": "i18n:widget_setting_stats_order",
+                        "DefaultValue": "",
+                        "Tooltip": "i18n:widget_setting_stats_order_tooltip",
+                        "MaxLines": 1,
+                        "Style": {
+                            "Width": 420
+                        }
+                    }
+                }
+            ]
         },
         {
             "Id": "argus-top-processes",
@@ -339,7 +470,31 @@
             "widget_metric_gpu": "GPU",
             "widget_metric_disk": "Disk read/write",
             "widget_metric_net": "Network receive/send",
-            "widget_metric_battery": "Battery"
+            "widget_metric_battery": "Battery",
+            "widget_setting_stats_metrics": "Displayed readings",
+            "widget_setting_stats_metrics_tooltip": "Choose which system readings to show. Unavailable sensors are hidden automatically.",
+            "widget_setting_stats_limit": "Reading count",
+            "widget_setting_stats_limit_tooltip": "Maximum number of readings shown after filtering and ordering (up to 12).",
+            "widget_setting_stats_order": "Display order",
+            "widget_setting_stats_order_tooltip": "Optional comma-separated metric IDs in display order. Unlisted selected readings follow in default order. IDs: cpu, cpu_temp, cpu_power, cpu_clock, memory, memory_available, gpu, gpu_temp, gpu_power, gpu_vram, disk_read, disk_write, network_receive, network_send, processes, threads, handles, uptime.",
+            "widget_stats_metric_cpu": "CPU usage",
+            "widget_stats_metric_cpu_temp": "CPU temperature",
+            "widget_stats_metric_cpu_power": "CPU power",
+            "widget_stats_metric_cpu_clock": "CPU clock",
+            "widget_stats_metric_memory": "Memory usage",
+            "widget_stats_metric_memory_available": "Available memory",
+            "widget_stats_metric_gpu": "GPU usage",
+            "widget_stats_metric_gpu_temp": "GPU temperature",
+            "widget_stats_metric_gpu_power": "GPU power",
+            "widget_stats_metric_gpu_vram": "GPU VRAM",
+            "widget_stats_metric_disk_read": "Disk read",
+            "widget_stats_metric_disk_write": "Disk write",
+            "widget_stats_metric_network_receive": "Network receive",
+            "widget_stats_metric_network_send": "Network send",
+            "widget_stats_metric_processes": "Processes",
+            "widget_stats_metric_threads": "Threads",
+            "widget_stats_metric_handles": "Handles",
+            "widget_stats_metric_uptime": "Uptime"
         },
         "zh_CN": {
             "plugin_description": "查询 Argus 任务管理器：系统概览、进程、历史记录、服务和启动项",
@@ -385,7 +540,31 @@
             "widget_metric_gpu": "GPU",
             "widget_metric_disk": "磁盘读/写",
             "widget_metric_net": "网络接收/发送",
-            "widget_metric_battery": "电池"
+            "widget_metric_battery": "电池",
+            "widget_setting_stats_metrics": "显示的读数",
+            "widget_setting_stats_metrics_tooltip": "选择要显示的系统读数；缺少对应传感器或数据时会自动隐藏。",
+            "widget_setting_stats_limit": "显示数量",
+            "widget_setting_stats_limit_tooltip": "筛选和排序后最多显示的读数数量（最多 12 个）。",
+            "widget_setting_stats_order": "显示顺序",
+            "widget_setting_stats_order_tooltip": "可选，按显示顺序填写用逗号分隔的指标 ID；未列出的已选读数按默认顺序排在后面。可用 ID：cpu, cpu_temp, cpu_power, cpu_clock, memory, memory_available, gpu, gpu_temp, gpu_power, gpu_vram, disk_read, disk_write, network_receive, network_send, processes, threads, handles, uptime。",
+            "widget_stats_metric_cpu": "CPU 占用",
+            "widget_stats_metric_cpu_temp": "CPU 温度",
+            "widget_stats_metric_cpu_power": "CPU 功耗",
+            "widget_stats_metric_cpu_clock": "CPU 频率",
+            "widget_stats_metric_memory": "内存占用",
+            "widget_stats_metric_memory_available": "可用内存",
+            "widget_stats_metric_gpu": "GPU 占用",
+            "widget_stats_metric_gpu_temp": "GPU 温度",
+            "widget_stats_metric_gpu_power": "GPU 功耗",
+            "widget_stats_metric_gpu_vram": "GPU 显存",
+            "widget_stats_metric_disk_read": "磁盘读",
+            "widget_stats_metric_disk_write": "磁盘写",
+            "widget_stats_metric_network_receive": "网络接收",
+            "widget_stats_metric_network_send": "网络发送",
+            "widget_stats_metric_processes": "进程数",
+            "widget_stats_metric_threads": "线程数",
+            "widget_stats_metric_handles": "句柄数",
+            "widget_stats_metric_uptime": "运行时间"
         }
     }
 }

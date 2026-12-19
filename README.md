@@ -51,7 +51,7 @@ On Wox 2.5.3 or later, enable **Homepage** as the start page with widgets turned
 | Widget | Template | Shows | Options |
 | --- | --- | --- | --- |
 | **System Load** | `gauges` | CPU, memory and GPU utilization gauges | — |
-| **System Readings** | `stats` | CPU usage, temperature and power, memory, GPU, disk and network traffic, process count | — |
+| **System Readings** | `stats` | CPU, memory, GPU, disk, network, process, thread, handle and uptime readings; choose which readings to show, the count (up to 12) and their order | — |
 | **Top Processes** | `list` | Highest-usage processes with PID and usage | Sort by `cpu`, `mem`, `gpu`, `disk`, or `net`; process count `3`, `6`, `9`, or `12` |
 | **Usage History** | `charts` | Historical trend line charts from Argus history | Time range `1h`, `24h`, `7d`, or `30d`; metric `cpu`, `temp`, `power`, `mem`, `gpu`, `disk`, `net`, or `battery` |
 
