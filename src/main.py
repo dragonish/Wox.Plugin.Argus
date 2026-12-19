@@ -526,6 +526,29 @@ def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
     return f"{down_label} {fmt_kibps(down)} · {up_label} {fmt_kibps(up)}"
 
 
+UNIT_SYMBOLS = {
+    "percent": "%",
+    "celsius": "°C",
+    "watts": "W",
+    "milliwatts": "mW",
+    "volts": "V",
+    "megahertz": "MHz",
+    "bytes": "B",
+    "bytesPerSecond": "B/s",
+    "rpm": "rpm",
+    "milliseconds": "ms",
+    "count": "",
+}
+
+
+def unit_symbol(unit: Any) -> str:
+    """Return the display symbol for a unit name reported by Argus."""
+    key = str(unit or "")
+    if key in UNIT_SYMBOLS:
+        return UNIT_SYMBOLS[key]
+    return key
+
+
 def fmt_quantity(value: Any, unit: str) -> str:
     """Format a metric value using the unit names Argus reports."""
     number = _num(value)
@@ -1478,6 +1501,7 @@ class ArgusPlugin(Plugin):
             if not points:
                 continue
             unit = str(info.get("unit") or (metrics.get(key) or {}).get("unit") or "")
+            unit_text = unit_symbol(unit)
             if len(present_keys) > 1 and key in TREND_KEY_LABEL_KEYS:
                 key_label = await tr.text(TREND_KEY_LABEL_KEYS[key])
             elif len(present_keys) > 1:
@@ -1492,7 +1516,7 @@ class ArgusPlugin(Plugin):
                 {
                     "type": "line-chart",
                     "Id": f"chart-{key}",
-                    "Title": f"{key_label} ({unit})" if unit else key_label,
+                    "Title": f"{key_label} ({unit_text})" if unit_text else key_label,
                     "Series": series_payload,
                 }
             )
@@ -2817,7 +2841,8 @@ class ArgusPlugin(Plugin):
             means = info.get("mean") or []
             peaks = info.get("max") or []
             preview_lines.append("")
-            unit_suffix = f" ({unit})" if unit else ""
+            unit_text = unit_symbol(unit)
+            unit_suffix = f" ({unit_text})" if unit_text else ""
             preview_lines.append(f"**{md_escape(key_labels[key])}**{unit_suffix}")
             numeric_peaks = [abs(_num(value) or 0) for value in peaks]
             scale = max(numeric_peaks, default=0) or 1

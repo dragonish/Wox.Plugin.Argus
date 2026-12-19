@@ -35,6 +35,7 @@ from src.main import (
     parse_service_argument,
     parse_trend_argument,
     truncate_window_title,
+    unit_symbol,
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -496,6 +497,16 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(fmt_quantity(65.4, "celsius"), "65.4 °C")
         self.assertEqual(fmt_quantity(4139, "megahertz"), "4.1 GHz")
         self.assertEqual(fmt_quantity(None, "percent"), "—")
+        self.assertEqual(unit_symbol("percent"), "%")
+        self.assertEqual(unit_symbol("celsius"), "°C")
+        self.assertEqual(unit_symbol("watts"), "W")
+        self.assertEqual(unit_symbol("bytes"), "B")
+        self.assertEqual(unit_symbol("bytesPerSecond"), "B/s")
+        self.assertEqual(unit_symbol("megahertz"), "MHz")
+        self.assertEqual(unit_symbol("milliseconds"), "ms")
+        self.assertEqual(unit_symbol("count"), "")
+        self.assertEqual(unit_symbol(""), "")
+        self.assertEqual(unit_symbol("customUnit"), "customUnit")
 
     def test_find_executable_configured_missing(self) -> None:
         self.assertIsNone(find_argus_executable(r"C:\definitely\missing\argus.exe"))
@@ -823,6 +834,8 @@ class TestQueries(unittest.TestCase):
         )
         self.assertFalse(summary.preview.default_hidden)
         self.assertIn("█", summary.preview.preview_data)
+        self.assertIn(f"**{api.tr('resource.cpu')}** (%)", summary.preview.preview_data)
+        self.assertNotIn("(percent)", summary.preview.preview_data)
         self.assertIn("shutdown", summary.preview.preview_data)
         self.assertEqual(summary.group, api.tr("group.history_trend"))
         self.assertEqual(summary.actions[1].id, "view_history_processes")
@@ -840,6 +853,9 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(
             response.results[0].title, api.tr("history.trend.title", metric=api.tr("resource.disk"), label=api.tr("history.range.7d"))
         )
+        self.assertIn(f"**{api.tr('history.trend.key.read')}** (B/s)", response.results[0].preview.preview_data)
+        self.assertIn(f"**{api.tr('history.trend.key.write')}** (B/s)", response.results[0].preview.preview_data)
+        self.assertNotIn("bytesPerSecond", response.results[0].preview.preview_data)
         bucket = next(result for result in response.results if result.title.startswith("12-14 00:00"))
         self.assertIn(api.tr("history.trend.key.read"), bucket.sub_title)
         self.assertIn(api.tr("history.trend.key.write"), bucket.sub_title)
@@ -1216,7 +1232,7 @@ class TestWidgets(unittest.TestCase):
         self.assertEqual(len(cpu_snapshot["Charts"]), 1)
         chart = cpu_snapshot["Charts"][0]
         self.assertEqual(chart["type"], "line-chart")
-        self.assertIn("CPU", chart["Title"])
+        self.assertEqual(chart["Title"], "CPU (%)")
         points = chart["Series"]["Points"]
         self.assertEqual(len(points), 3)
         self.assertEqual(points[0]["Time"], iso_to_millis("2026-12-14T00:00:00+08:00"))
@@ -1230,6 +1246,10 @@ class TestWidgets(unittest.TestCase):
 
         disk_snapshot = snapshots["disk"]
         self.assertEqual([chart["Id"] for chart in disk_snapshot["Charts"]], ["chart-diskRead", "chart-diskWrite"])
+        self.assertEqual(
+            [chart["Title"] for chart in disk_snapshot["Charts"]],
+            [f"{api.tr('history.trend.key.read')} (B/s)", f"{api.tr('history.trend.key.write')} (B/s)"],
+        )
         self.assertNotIn("Min", disk_snapshot["Charts"][0]["Series"])
         series_calls = [arguments for tool, arguments in calls if tool == "get_history_series"]
         self.assertEqual(series_calls[-1]["keys"], ["diskRead", "diskWrite"])
