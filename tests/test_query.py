@@ -20,11 +20,14 @@ from src.main import (
     Translator,
     clean_window_titles,
     find_argus_executable,
+    fmt_duration_seconds,
     fmt_kibps,
     fmt_mib,
     fmt_mib_compact,
     fmt_quantity,
+    fmt_quantity_with_unit,
     fmt_time_range,
+    format_duration_text,
     history_moment,
     history_range,
     iso_to_millis,
@@ -35,6 +38,7 @@ from src.main import (
     parse_query,
     parse_service_argument,
     parse_trend_argument,
+    split_quantity,
     truncate_window_title,
     unit_symbol,
 )
@@ -326,7 +330,7 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
             }
         if tool == "find_history_events":
             return {
-                "found": 1,
+                "found": 2,
                 "events": [
                     {
                         "kind": "highUsage",
@@ -336,7 +340,16 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                         "peak": 97.0,
                         "unit": "%",
                         "topProgram": {"name": "ffmpeg.exe", "sharePercent": 71.0},
-                    }
+                    },
+                    {
+                        "kind": "highUsage",
+                        "resource": "disk",
+                        "from": "2026-12-13T15:00:00+08:00",
+                        "to": "2026-12-13T15:10:00+08:00",
+                        "peak": 318468.2,
+                        "unit": "KiB/s",
+                        "topProgram": {"name": "chrome.exe", "sharePercent": 40.0},
+                    },
                 ],
             }
         if tool == "get_history_moment":
@@ -486,11 +499,16 @@ class TestParsing(unittest.TestCase):
     def test_formatting(self) -> None:
         self.assertEqual(fmt_mib(512), "512 MiB")
         self.assertEqual(fmt_mib(1536), "1.5 GiB")
+        self.assertEqual(fmt_mib(1024 * 1024), "1.0 TiB")
         self.assertEqual(fmt_kibps(512), "512 KiB/s")
         self.assertEqual(fmt_kibps(2048), "2.0 MiB/s")
+        self.assertEqual(fmt_kibps(318468.2), "311.0 MiB/s")
+        self.assertEqual(fmt_kibps(1024**2 * 1.5), "1.5 GiB/s")
+        self.assertEqual(fmt_kibps(1024**2 - 0.04), "1.0 GiB/s")
         self.assertEqual(fmt_mib(None), "—")
         self.assertEqual(fmt_mib_compact(512), "512M")
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
+        self.assertEqual(fmt_mib_compact(1024 * 1024), "1.0T")
         self.assertEqual(fmt_mib_compact(None), "—")
         self.assertEqual(
             fmt_time_range("2026-12-13T08:00:00+08:00", "2026-12-13T23:00:00+08:00"),
@@ -502,10 +520,36 @@ class TestParsing(unittest.TestCase):
         )
         self.assertEqual(fmt_quantity(0.25, "percent"), "0.2%")
         self.assertEqual(fmt_quantity(64 * 1024**3, "bytes"), "64.0 GiB")
+        self.assertEqual(fmt_quantity(1024**4, "bytes"), "1.0 TiB")
         self.assertEqual(fmt_quantity(2048, "bytesPerSecond"), "2.0 KiB/s")
+        self.assertEqual(fmt_quantity(1024**3, "bytesPerSecond"), "1.0 GiB/s")
+        self.assertEqual(fmt_quantity(318468.2, "KiB/s"), "311.0 MiB/s")
+        self.assertEqual(fmt_quantity(1536, "MiB"), "1.5 GiB")
         self.assertEqual(fmt_quantity(65.4, "celsius"), "65.4 °C")
         self.assertEqual(fmt_quantity(4139, "megahertz"), "4.1 GHz")
+        self.assertEqual(fmt_quantity(1500, "watts"), "1.5 kW")
+        self.assertEqual(fmt_quantity(999.96, "watts"), "1.0 kW")
+        self.assertEqual(fmt_quantity(1500, "mW"), "1.5 W")
+        self.assertEqual(fmt_quantity(1500, "ms"), "1.5 s")
+        self.assertEqual(fmt_quantity(1000, "Mbps"), "1.0 Gbps")
+        self.assertEqual(fmt_quantity_with_unit(318468.2, "KiB/s"), "311.0 MiB/s")
+        self.assertEqual(fmt_quantity_with_unit(97.0, "%"), "97.0%")
+        self.assertEqual(fmt_quantity_with_unit(123.4, "customUnit"), "123.4 customUnit")
+        self.assertEqual(fmt_quantity_with_unit(None, "KiB/s"), "—")
+        self.assertEqual(split_quantity(1499, "watts"), ("1.5", "kW"))
+        self.assertEqual(split_quantity(65, "watts"), ("65.0", "W"))
         self.assertEqual(fmt_quantity(None, "percent"), "—")
+        self.assertEqual(fmt_duration_seconds(5), ("seconds", 5))
+        self.assertEqual(fmt_duration_seconds(90)[0], "minutes")
+        self.assertEqual(fmt_duration_seconds(3599)[0], "hours")
+        self.assertEqual(fmt_duration_seconds(7200)[0], "hours")
+        self.assertEqual(fmt_duration_seconds(95400)[0], "days")
+        self.assertTrue(any(key.startswith("duration.") for key in load_translations("en_US")))
+        zh = Translator(FakeApi("zh_CN"), Context.new())
+        en = Translator(FakeApi("en_US"), Context.new())
+        self.assertEqual(asyncio.run(format_duration_text(zh, 95400)), "1.1 天")
+        self.assertEqual(asyncio.run(format_duration_text(en, 95400)), "1.1 d")
+        self.assertEqual(asyncio.run(format_duration_text(en, 5, seconds_decimals=1)), "5.0 s")
         self.assertEqual(unit_symbol("percent"), "%")
         self.assertEqual(unit_symbol("celsius"), "°C")
         self.assertEqual(unit_symbol("watts"), "W")
@@ -800,7 +844,14 @@ class TestQueries(unittest.TestCase):
         )
         self.assertIn("12-13 14:00–14:20", event.sub_title)
         self.assertNotIn("2026-12-13T14:00:00", event.sub_title)
-        self.assertEqual(event.tails[0].text, api.tr("history.event.peak", peak=97.0, unit="%"))
+        self.assertEqual(event.tails[0].text, api.tr("history.event.peak", value="97.0%"))
+        disk_event = next(
+            result
+            for result in response.results
+            if result.title == api.tr("history.event.high_usage_title", resource=api.tr("resource.disk"))
+        )
+        self.assertEqual(disk_event.tails[0].text, api.tr("history.event.peak", value="311.0 MiB/s"))
+        self.assertNotIn("KiB/s", disk_event.tails[0].text)
         self.assertEqual([tool for tool, _ in calls], ["get_history_processes", "find_history_events"])
 
     def test_history_moment(self) -> None:
@@ -1011,6 +1062,7 @@ class TestQueries(unittest.TestCase):
         self.assertNotIn("nic.deadbeef.receive", summary.sub_title)
         self.assertIn("62.5 °C", summary.preview.preview_data)
         self.assertIn("552.2 KiB/s", summary.preview.preview_data)
+        self.assertIn(api.tr("history.moment.preview.span", value="5.0 s"), summary.preview.preview_data)
         moment_group = api.tr("group.top_processes_at_time")
         moment_process = next(result for result in response.results if result.group == moment_group)
         self.assertEqual(moment_process.sub_title, api.tr("history.moment.process.subtitle", pid=4242))
@@ -1046,7 +1098,10 @@ class TestQueries(unittest.TestCase):
         self.assertIn("Response 0.1 ms", disk_result.preview.preview_data)
         self.assertIn("Temp 29.0 °C", disk_result.preview.preview_data)
         self.assertIn("Ethernet", network_result.preview.preview_data)
-        self.assertIn("Link 1000 Mbps", network_result.preview.preview_data)
+        self.assertIn("Link 1.0 Gbps", network_result.preview.preview_data)
+        self.assertIn("4.6 GHz", cpu_result.preview.preview_data)
+        self.assertIn("65.0 W", cpu_result.preview.preview_data)
+        self.assertIn("Uptime 1.1 d", processes_result.sub_title)
         self.assertIn("12-13 16:14", processes_result.preview.preview_data)
         self.assertIn("12-14 21:56", processes_result.preview.preview_data)
 
@@ -1107,6 +1162,7 @@ class TestQueries(unittest.TestCase):
 
                 history = run_query(plugin, "yesterday", command="history")
                 self.assertEqual(history.results[0].group, api.tr("group.history"))
+                self.assertTrue(any("311.0 MiB/s" in tail.text for result in history.results for tail in result.tails))
 
                 trend = run_query(plugin, "7d cpu", command="trend")
                 self.assertEqual(trend.results[0].group, api.tr("group.history_trend"))
@@ -1256,6 +1312,9 @@ class TestWidgets(unittest.TestCase):
         wide = snapshots[1]
         wide_ids = [metric["Id"] for metric in wide["Stats"]]
         self.assertEqual(wide_ids, ["cpu", "cpu_temp", "cpu_power", "memory", "gpu", "disk", "network", "processes"])
+        stats_by_id = {metric["Id"]: metric for metric in wide["Stats"]}
+        self.assertEqual((stats_by_id["cpu_temp"]["Value"], stats_by_id["cpu_temp"]["Unit"]), ("55.0", "°C"))
+        self.assertEqual((stats_by_id["cpu_power"]["Value"], stats_by_id["cpu_power"]["Unit"]), ("65.0", "W"))
         wide_actions = {action["Id"] for action in wide["Actions"]}
         for metric in wide["Stats"]:
             for action_id in metric.get("ActionIds") or []:
@@ -1450,7 +1509,7 @@ class TestWidgets(unittest.TestCase):
 
 class TestI18n(unittest.TestCase):
     KEY_PATTERN = re.compile(
-        r'"((?:action|error|terminate|toast|form|help|overview|process|pid|history|'
+        r'"((?:action|error|terminate|toast|form|help|overview|process|pid|history|duration|'
         r'service|startup|resource|group|label|list|generic|widget)\.[a-z0-9_]+(?:\.[a-z0-9_]+)*)"'
     )
 

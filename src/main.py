@@ -494,32 +494,113 @@ def widget_query_id(query: str) -> str:
     return f"open_query:{query}"
 
 
+_BINARY_BYTE_UNITS = (
+    (1024.0**5, "PiB", "P"),
+    (1024.0**4, "TiB", "T"),
+    (1024.0**3, "GiB", "G"),
+    (1024.0**2, "MiB", "M"),
+    (1024.0, "KiB", "K"),
+    (1.0, "B", "B"),
+)
+_BINARY_RATE_UNITS = tuple((factor, f"{unit}/s", f"{compact}/s") for factor, unit, compact in _BINARY_BYTE_UNITS)
+_MIB_UNITS = (
+    (1024.0**3, "PiB", "P"),
+    (1024.0**2, "TiB", "T"),
+    (1024.0, "GiB", "G"),
+    (1.0, "MiB", "M"),
+)
+_GIB_UNITS = (
+    (1024.0**2, "PiB", "P"),
+    (1024.0, "TiB", "T"),
+    (1.0, "GiB", "G"),
+)
+_KIBPS_UNITS = (
+    (1024.0**4, "PiB/s", "P/s"),
+    (1024.0**3, "TiB/s", "T/s"),
+    (1024.0**2, "GiB/s", "G/s"),
+    (1024.0, "MiB/s", "M/s"),
+    (1.0, "KiB/s", "K/s"),
+)
+_POWER_WATT_UNITS = (
+    (1_000_000.0, "MW", "MW"),
+    (1_000.0, "kW", "kW"),
+    (1.0, "W", "W"),
+)
+_POWER_MILLIWATT_UNITS = (
+    (1_000_000.0, "kW", "kW"),
+    (1_000.0, "W", "W"),
+    (1.0, "mW", "mW"),
+)
+_FREQUENCY_MHZ_UNITS = (
+    (1_000_000.0, "THz", "THz"),
+    (1_000.0, "GHz", "GHz"),
+    (1.0, "MHz", "MHz"),
+)
+_NETWORK_MBPS_UNITS = (
+    (1_000_000.0, "Tbps", "Tbps"),
+    (1_000.0, "Gbps", "Gbps"),
+    (1.0, "Mbps", "Mbps"),
+)
+_TIME_MS_UNITS = (
+    (3_600_000.0, "h", "h"),
+    (60_000.0, "min", "min"),
+    (1_000.0, "s", "s"),
+    (1.0, "ms", "ms"),
+)
+
+
+def _format_scaled(
+    number: float,
+    units: tuple[tuple[float, str, str], ...],
+    *,
+    compact: bool = False,
+    base_decimals: int = 0,
+    scaled_decimals: int = 1,
+) -> str:
+    """Format a number by scaling it upward through a descending unit ladder."""
+    magnitude = abs(number)
+    index = len(units) - 1
+    for candidate, (factor, _full, _compact) in enumerate(units):
+        if magnitude >= factor:
+            index = candidate
+            break
+    while True:
+        factor, full_unit, compact_unit = units[index]
+        decimals = base_decimals if index == len(units) - 1 else scaled_decimals
+        scaled = number / factor
+        if index > 0:
+            ratio = units[index - 1][0] / factor
+            if abs(scaled) >= ratio - 0.5 * (10**-decimals):
+                index -= 1
+                continue
+        break
+    unit = compact_unit if compact else full_unit
+    formatted = f"{scaled:.{decimals}f}"
+    if not unit:
+        return formatted
+    return f"{formatted}{unit}" if compact else f"{formatted} {unit}"
+
+
 def fmt_mib(value: Any) -> str:
     number = _num(value)
     if number is None:
         return "—"
-    if abs(number) >= 1024:
-        return f"{number / 1024:.1f} GiB"
-    return f"{number:.0f} MiB"
+    return _format_scaled(number, _MIB_UNITS, base_decimals=0, scaled_decimals=1)
 
 
 def fmt_mib_compact(value: Any) -> str:
-    """Short MiB/GiB label for narrow result tails; tooltips keep the full form."""
+    """Short MiB/GiB/TiB label for narrow result tails; tooltips keep the full form."""
     number = _num(value)
     if number is None:
         return "—"
-    if abs(number) >= 1024:
-        return f"{number / 1024:.1f}G"
-    return f"{number:.0f}M"
+    return _format_scaled(number, _MIB_UNITS, compact=True, base_decimals=0, scaled_decimals=1)
 
 
 def fmt_kibps(value: Any) -> str:
     number = _num(value)
     if number is None:
         return "—"
-    if abs(number) >= 1024:
-        return f"{number / 1024:.1f} MiB/s"
-    return f"{number:.0f} KiB/s"
+    return _format_scaled(number, _KIBPS_UNITS, base_decimals=0, scaled_decimals=1)
 
 
 def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
@@ -535,10 +616,21 @@ UNIT_SYMBOLS = {
     "megahertz": "MHz",
     "bytes": "B",
     "bytesPerSecond": "B/s",
+    "megabitsPerSecond": "Mbps",
     "rpm": "rpm",
     "milliseconds": "ms",
     "count": "",
 }
+
+_BYTE_UNIT_FACTORS = {
+    "B": 1.0,
+    "KiB": 1024.0,
+    "MiB": 1024.0**2,
+    "GiB": 1024.0**3,
+    "TiB": 1024.0**4,
+    "PiB": 1024.0**5,
+}
+_RATE_UNIT_FACTORS = {f"{unit}/s": factor for unit, factor in _BYTE_UNIT_FACTORS.items()}
 
 
 def unit_symbol(unit: Any) -> str:
@@ -549,59 +641,112 @@ def unit_symbol(unit: Any) -> str:
     return key
 
 
+def _normalize_quantity(number: float, unit: Any) -> tuple[float, str] | None:
+    """Convert canonical or suffixed unit names into a base value and canonical unit."""
+    key = str(unit or "").strip()
+    if not key:
+        return None
+    if key == "bytes":
+        return number, "bytes"
+    if key in _BYTE_UNIT_FACTORS:
+        return number * _BYTE_UNIT_FACTORS[key], "bytes"
+    if key in ("bytesPerSecond", "bytes/s"):
+        return number, "bytesPerSecond"
+    if key in _RATE_UNIT_FACTORS:
+        return number * _RATE_UNIT_FACTORS[key], "bytesPerSecond"
+    if key in ("percent", "%"):
+        return number, "percent"
+    if key in ("celsius", "°C", "℃"):
+        return number, "celsius"
+    if key in ("watts", "W"):
+        return number, "watts"
+    if key in ("milliwatts", "mW"):
+        return number, "milliwatts"
+    if key in ("kilowatts", "kW"):
+        return number * 1000.0, "watts"
+    if key in ("volts", "V"):
+        return number, "volts"
+    if key in ("megahertz", "MHz"):
+        return number, "megahertz"
+    if key in ("gigahertz", "GHz"):
+        return number * 1000.0, "megahertz"
+    if key in ("megabitsPerSecond", "Mbps"):
+        return number, "megabitsPerSecond"
+    if key == "Gbps":
+        return number * 1000.0, "megabitsPerSecond"
+    if key == "rpm":
+        return number, "rpm"
+    if key in ("milliseconds", "ms"):
+        return number, "milliseconds"
+    if key == "count":
+        return number, "count"
+    return None
+
+
 def fmt_quantity(value: Any, unit: str) -> str:
-    """Format a metric value using the unit names Argus reports."""
+    """Format a metric value using the unit names or suffixed symbols Argus reports."""
     number = _num(value)
     if number is None:
         return "—"
-    if unit == "percent":
+    normalized = _normalize_quantity(number, unit)
+    if normalized is None:
+        if number == int(number):
+            return f"{number:.0f}"
+        return f"{number:.1f}"
+    number, canonical = normalized
+    if canonical == "percent":
         return f"{number:.1f}%"
-    if unit == "bytes":
-        if abs(number) >= 1024**3:
-            return f"{number / 1024**3:.1f} GiB"
-        if abs(number) >= 1024**2:
-            return f"{number / 1024**2:.1f} MiB"
-        if abs(number) >= 1024:
-            return f"{number / 1024:.1f} KiB"
-        return f"{number:.0f} B"
-    if unit == "bytesPerSecond":
-        if abs(number) >= 1024**2:
-            return f"{number / 1024**2:.1f} MiB/s"
-        if abs(number) >= 1024:
-            return f"{number / 1024:.1f} KiB/s"
-        return f"{number:.0f} B/s"
-    if unit == "celsius":
+    if canonical == "celsius":
         return f"{number:.1f} °C"
-    if unit == "watts":
-        return f"{number:.1f} W"
-    if unit == "milliwatts":
-        if abs(number) >= 1000:
-            return f"{number / 1000:.1f} W"
-        return f"{number:.0f} mW"
-    if unit == "volts":
+    if canonical == "bytes":
+        return _format_scaled(number, _BINARY_BYTE_UNITS, base_decimals=0, scaled_decimals=1)
+    if canonical == "bytesPerSecond":
+        return _format_scaled(number, _BINARY_RATE_UNITS, base_decimals=0, scaled_decimals=1)
+    if canonical == "watts":
+        return _format_scaled(number, _POWER_WATT_UNITS, base_decimals=1, scaled_decimals=1)
+    if canonical == "milliwatts":
+        return _format_scaled(number, _POWER_MILLIWATT_UNITS, base_decimals=0, scaled_decimals=1)
+    if canonical == "volts":
         return f"{number:.1f} V"
-    if unit == "megahertz":
-        if abs(number) >= 1000:
-            return f"{number / 1000:.1f} GHz"
-        return f"{number:.0f} MHz"
-    if unit == "rpm":
+    if canonical == "megahertz":
+        return _format_scaled(number, _FREQUENCY_MHZ_UNITS, base_decimals=0, scaled_decimals=1)
+    if canonical == "megabitsPerSecond":
+        return _format_scaled(number, _NETWORK_MBPS_UNITS, base_decimals=0, scaled_decimals=1)
+    if canonical == "rpm":
         return f"{number:.0f} rpm"
-    if unit == "milliseconds":
-        return f"{number:.1f} ms"
-    if unit == "count":
+    if canonical == "milliseconds":
+        return _format_scaled(number, _TIME_MS_UNITS, base_decimals=1, scaled_decimals=1)
+    if canonical == "count":
         return f"{number:.0f}"
-    if number == int(number):
-        return f"{number:.0f}"
-    return f"{number:.1f}"
+    return f"{number:.0f}" if number == int(number) else f"{number:.1f}"
+
+
+def fmt_quantity_with_unit(value: Any, unit: Any) -> str:
+    """Format a quantity with its raw unit preserved when the unit is unknown."""
+    number = _num(value)
+    if number is None:
+        return "—"
+    key = str(unit or "").strip()
+    if _normalize_quantity(number, key) is not None:
+        return fmt_quantity(number, key)
+    text = f"{number:.0f}" if number == int(number) else f"{number:.1f}"
+    return f"{text} {key}".strip()
+
+
+def split_quantity(value: Any, unit: str) -> tuple[str, str]:
+    """Split a spaced formatted quantity such as '65.0 W' into value and unit parts."""
+    text = fmt_quantity(value, unit)
+    number_text, separator, unit_text = text.rpartition(" ")
+    if separator:
+        return number_text, unit_text
+    return text, ""
 
 
 def fmt_size_gib(value: Any) -> str:
     number = _num(value)
     if number is None:
         return "—"
-    if abs(number) >= 1024:
-        return f"{number / 1024:.1f} TiB"
-    return f"{number:.1f} GiB"
+    return _format_scaled(number, _GIB_UNITS, base_decimals=1, scaled_decimals=1)
 
 
 def fmt_iso_time(text: Any, *, with_date: bool = True) -> str:
@@ -646,16 +791,43 @@ def iso_to_millis(value: Any) -> int | None:
     return int(parsed.timestamp() * 1000)
 
 
+DURATION_UNIT_KEYS = {
+    "seconds": "duration.seconds",
+    "minutes": "duration.minutes",
+    "hours": "duration.hours",
+    "days": "duration.days",
+}
+
+
 def fmt_duration_seconds(seconds: Any) -> tuple[str, float]:
-    """Return (unit_key, value) describing a bucket width."""
+    """Return (unit_key, value) describing a duration, promoting near unit boundaries."""
     number = _num(seconds)
     if number is None or number <= 0:
         return "seconds", 0
-    if number >= 3600:
+    if number >= 86400 - 180:
+        return "days", number / 86400
+    if number >= 3600 - 30:
         return "hours", number / 3600
-    if number >= 60:
+    if number >= 60 - 0.5:
         return "minutes", number / 60
     return "seconds", number
+
+
+async def format_duration_text(
+    tr: Translator,
+    seconds: Any,
+    *,
+    seconds_decimals: int = 0,
+    minutes_decimals: int = 0,
+) -> str:
+    unit, value = fmt_duration_seconds(seconds)
+    if unit in ("days", "hours"):
+        value_text = f"{value:.1f}"
+    elif unit == "minutes":
+        value_text = f"{value:.{minutes_decimals}f}"
+    else:
+        value_text = f"{value:.{seconds_decimals}f}"
+    return await tr.text(DURATION_UNIT_KEYS[unit], value=value_text)
 
 
 def expand_path(path: str) -> str:
@@ -1217,22 +1389,24 @@ class ArgusPlugin(Plugin):
             }
         )
         if cpu.get("packageCelsius") is not None:
+            cpu_temp_value, cpu_temp_unit = split_quantity(cpu.get("packageCelsius"), "celsius")
             metrics.append(
                 {
                     "Id": "cpu_temp",
                     "Label": await tr.text("widget.stats.cpu_temp"),
-                    "Value": fmt_quantity(cpu.get("packageCelsius"), "celsius").removesuffix(" °C"),
-                    "Unit": "°C",
+                    "Value": cpu_temp_value,
+                    "Unit": cpu_temp_unit,
                     "Tooltip": await tr.text("widget.stats.cpu_temp"),
                 }
             )
         if cpu.get("packageWatts") is not None:
+            cpu_power_value, cpu_power_unit = split_quantity(cpu.get("packageWatts"), "watts")
             metrics.append(
                 {
                     "Id": "cpu_power",
                     "Label": await tr.text("widget.stats.cpu_power"),
-                    "Value": fmt_quantity(cpu.get("packageWatts"), "watts").removesuffix(" W"),
-                    "Unit": "W",
+                    "Value": cpu_power_value,
+                    "Unit": cpu_power_unit,
                     "Tooltip": await tr.text("widget.stats.cpu_power"),
                 }
             )
@@ -1927,18 +2101,18 @@ class ArgusPlugin(Plugin):
             logical=cpu.get("logicalProcessors") or "—",
         )
         if cpu.get("clockMHz"):
-            cpu_subtitle += f" · {cpu.get('clockMHz')} MHz"
+            cpu_subtitle += f" · {fmt_quantity(cpu.get('clockMHz'), 'megahertz')}"
         if cpu.get("packageCelsius") is not None:
-            cpu_subtitle += f" · {fmt_percent(cpu.get('packageCelsius')).replace('%', '°C')}"
+            cpu_subtitle += f" · {fmt_quantity(cpu.get('packageCelsius'), 'celsius')}"
         cpu_preview = await tr.text(
             "overview.cpu.preview",
             name=md_escape(cpu_name),
             usage=fmt_percent(cpu.get("usagePercent")),
             kernel=fmt_percent(cpu.get("kernelPercent")),
             busiest=fmt_percent(cpu.get("busiestLogicalProcessorPercent")),
-            clock=cpu.get("clockMHz") or "—",
-            temperature=cpu.get("packageCelsius") if cpu.get("packageCelsius") is not None else "—",
-            watts=cpu.get("packageWatts") if cpu.get("packageWatts") is not None else "—",
+            clock=fmt_quantity(cpu.get("clockMHz") or None, "megahertz"),
+            temperature=fmt_quantity(cpu.get("packageCelsius"), "celsius"),
+            watts=fmt_quantity(cpu.get("packageWatts"), "watts"),
         )
         if cpu.get("thermalThrottling") is not None:
             throttling = await tr.text("generic.yes" if cpu.get("thermalThrottling") else "generic.no")
@@ -1992,9 +2166,9 @@ class ArgusPlugin(Plugin):
                 shared=fmt_mib(gpu.get("sharedUsedMiB")),
             )
             if gpu.get("celsius") is not None:
-                gpu_subtitle += f" · {gpu.get('celsius')}°C"
+                gpu_subtitle += f" · {fmt_quantity(gpu.get('celsius'), 'celsius')}"
             if gpu.get("watts") is not None:
-                gpu_subtitle += f" · {gpu.get('watts')} W"
+                gpu_subtitle += f" · {fmt_quantity(gpu.get('watts'), 'watts')}"
             add(
                 Result(
                     title=f"{gpu.get('name') or 'GPU'} {fmt_percent(gpu.get('usagePercent'))}",
@@ -2084,7 +2258,7 @@ class ArgusPlugin(Plugin):
                 net_extra.append(kind_label if kind_label != kind_key else kind)
             link_mbps = _num(n.get("linkMbps"))
             if link_mbps is not None:
-                net_extra.append(await tr.text("overview.network.link_part", value=f"{link_mbps:g}"))
+                net_extra.append(await tr.text("overview.network.link_part", value=fmt_quantity(link_mbps, "megabitsPerSecond")))
             if net_extra:
                 net_line += " · " + " · ".join(net_extra)
             net_lines_list.append(net_line)
@@ -2124,6 +2298,8 @@ class ArgusPlugin(Plugin):
                     end=fmt_iso_time(history.get("to")),
                 )
             )
+        uptime_hours = _num(overview.get("uptimeHours"))
+        uptime_text = await format_duration_text(tr, uptime_hours * 3600) if uptime_hours is not None else "—"
         add(
             Result(
                 title=await tr.text("overview.processes.title", count=processes_info.get("count") or "—"),
@@ -2131,7 +2307,7 @@ class ArgusPlugin(Plugin):
                     "overview.processes.subtitle",
                     threads=processes_info.get("threads") or "—",
                     handles=processes_info.get("handles") or "—",
-                    uptime=overview.get("uptimeHours") or "—",
+                    uptime=uptime_text,
                     recording=recording,
                 ),
                 icon=icon(),
@@ -2679,11 +2855,12 @@ class ArgusPlugin(Plugin):
         sort_resource_label = await tr.text(HISTORY_SORT_RESOURCE_KEYS.get(sort_by, "resource.cpu"))
 
         recorded = _num(top.get("recordedSeconds")) or 0
+        recorded_text = await format_duration_text(tr, recorded)
         summary_subtitle = await tr.text(
             "history.summary.subtitle",
             start=f"{start:%Y-%m-%d %H:%M}",
             end=f"{end:%Y-%m-%d %H:%M}",
-            hours=f"{recorded / 3600:.1f}",
+            recorded=recorded_text,
             count=top.get("listed") or 0,
         )
         summary_subtitle += await tr.text("history.summary.sort_suffix", resource=sort_resource_label)
@@ -2791,8 +2968,7 @@ class ArgusPlugin(Plugin):
                     tail(
                         await tr.text(
                             "history.event.peak",
-                            peak=event.get("peak") or "—",
-                            unit=event.get("unit") or "",
+                            value=fmt_quantity_with_unit(event.get("peak"), event.get("unit")),
                         ),
                         ResultTailTextCategory.WARNING,
                     )
@@ -2891,13 +3067,7 @@ class ArgusPlugin(Plugin):
             else:
                 key_labels[key] = metric_label
 
-        duration_unit, duration_value = fmt_duration_seconds(answer.get("bucketSeconds"))
-        if duration_unit == "hours":
-            bucket_text = await tr.text("history.trend.duration_hours", value=f"{duration_value:.1f}")
-        elif duration_unit == "minutes":
-            bucket_text = await tr.text("history.trend.duration_minutes", value=f"{duration_value:.0f}")
-        else:
-            bucket_text = await tr.text("history.trend.duration_seconds", value=f"{duration_value:.0f}")
+        bucket_text = await format_duration_text(tr, answer.get("bucketSeconds"))
 
         preview_lines = [await tr.text("history.trend.preview_title", label=md_escape(metric_label))]
         for key in active_keys:
@@ -3095,7 +3265,17 @@ class ArgusPlugin(Plugin):
         preview_lines = [await tr.text("history.moment.preview.title", time=f"{moment:%Y-%m-%d %H:%M}")]
         span_seconds = _num(answer.get("spanSeconds"))
         if span_seconds is not None:
-            preview_lines.append(await tr.text("history.moment.preview.span", value=f"{span_seconds:.1f}"))
+            preview_lines.append(
+                await tr.text(
+                    "history.moment.preview.span",
+                    value=await format_duration_text(
+                        tr,
+                        span_seconds,
+                        seconds_decimals=1,
+                        minutes_decimals=1,
+                    ),
+                )
+            )
         if any(_num(system.get(key)) is not None for key in ("cpu", "cpuTemp", "cpuPower")):
             preview_lines.append(
                 await tr.text(
