@@ -1091,6 +1091,12 @@ class TestWidgets(unittest.TestCase):
             [setting["Value"]["Key"] for setting in widgets["argus-top-processes"]["SettingDefinitions"]],
             ["sortBy", "limit"],
         )
+        limit_setting = widgets["argus-top-processes"]["SettingDefinitions"][1]["Value"]
+        self.assertEqual(limit_setting["DefaultValue"], "6")
+        self.assertEqual(
+            [option["Value"] for option in limit_setting["Options"]],
+            ["3", "6", "9", "12"],
+        )
         self.assertEqual(
             [setting["Value"]["Key"] for setting in widgets["argus-history"]["SettingDefinitions"]],
             ["range", "metric"],
@@ -1161,7 +1167,7 @@ class TestWidgets(unittest.TestCase):
         result = self._snapshots(
             plugin,
             [
-                {"InstanceId": "cpu", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "cpu", "limit": "5"}},
+                {"InstanceId": "cpu", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "cpu", "limit": "6"}},
                 {"InstanceId": "mem", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "mem", "limit": "9"}},
                 {"InstanceId": "bad", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "bogus", "limit": "nope"}},
                 {"InstanceId": "clamped", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "gpu", "limit": "50"}},
@@ -1169,13 +1175,13 @@ class TestWidgets(unittest.TestCase):
         )
         snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
         process_calls = [arguments for tool, arguments in calls if tool == "list_processes"]
-        # The "bad" instance falls back to the same (cpu, 5) inputs as "cpu" and reuses its cache.
+        # The "bad" instance falls back to the same (cpu, 6) inputs as "cpu" and reuses its cache.
         self.assertEqual(
             process_calls,
             [
-                {"sortBy": "cpu", "limit": 5},
+                {"sortBy": "cpu", "limit": 6},
                 {"sortBy": "memory", "limit": 9},
-                {"sortBy": "gpu", "limit": 10},
+                {"sortBy": "gpu", "limit": 12},
             ],
         )
         cpu_snapshot = snapshots["cpu"]

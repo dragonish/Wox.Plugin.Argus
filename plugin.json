@@ -134,23 +134,23 @@
                     "Value": {
                         "Key": "limit",
                         "Label": "i18n:widget_setting_limit",
-                        "DefaultValue": "5",
+                        "DefaultValue": "6",
                         "Options": [
                             {
                                 "Label": "3",
                                 "Value": "3"
                             },
                             {
-                                "Label": "5",
-                                "Value": "5"
+                                "Label": "6",
+                                "Value": "6"
                             },
                             {
-                                "Label": "8",
-                                "Value": "8"
+                                "Label": "9",
+                                "Value": "9"
                             },
                             {
-                                "Label": "10",
-                                "Value": "10"
+                                "Label": "12",
+                                "Value": "12"
                             }
                         ]
                     }

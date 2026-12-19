@@ -1323,12 +1323,12 @@ class ArgusPlugin(Plugin):
     def _widget_process_settings(self, settings: dict[str, Any]) -> tuple[str, str, int]:
         raw_sort = str(settings.get("sortBy") or "cpu").strip().lower()
         sort_by, query_token = WIDGET_PROCESS_SORTS.get(raw_sort, WIDGET_PROCESS_SORTS["cpu"])
-        raw_limit = str(settings.get("limit") or "5").strip()
+        raw_limit = str(settings.get("limit") or "6").strip()
         try:
             limit = int(raw_limit)
         except ValueError:
-            limit = 5
-        return sort_by, query_token, max(1, min(10, limit))
+            limit = 6
+        return sort_by, query_token, max(1, min(12, limit))
 
     def _widget_process_accessory(self, sort_by: str, row: dict[str, Any]) -> str:
         if sort_by == "memory":
