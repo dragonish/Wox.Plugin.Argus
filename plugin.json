@@ -6,7 +6,7 @@
     "Name": "Argus",
     "Description": "i18n:plugin_description",
     "Author": "dragonish",
-    "Version": "1.3.0",
+    "Version": "1.3.1",
     "MinWoxVersion": "2.5.3",
     "Runtime": "python",
     "Website": "https://github.com/dragonish/Wox.Plugin.Argus",
