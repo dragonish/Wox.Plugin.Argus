@@ -304,7 +304,7 @@
   "widget.stats.threads": "线程数",
   "widget.stats.handles": "句柄数",
   "widget.stats.uptime": "运行时间",
-  "widget.top_processes.title": "高占用进程",
+  "widget.top_processes.title": "进程排行",
   "widget.history.title": "使用历史",
   "widget.history.empty_title": "暂无历史数据",
   "widget.history.empty_subtitle": "Argus 在该指标和时间范围内没有记录到样本。",

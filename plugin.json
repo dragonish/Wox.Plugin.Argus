@@ -518,7 +518,7 @@
             "setting_confirm_end_process_tooltip": "结束进程前先显示确认表单。",
             "widget_overview_name": "系统负载",
             "widget_stats_name": "系统读数",
-            "widget_top_processes_name": "高占用进程",
+            "widget_top_processes_name": "进程排行",
             "widget_history_name": "使用历史",
             "widget_setting_sort_by": "进程排序依据",
             "widget_setting_limit": "显示数量",
