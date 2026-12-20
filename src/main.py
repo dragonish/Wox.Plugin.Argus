@@ -35,6 +35,7 @@ from wox_plugin import (
     CopyParams,
     CopyType,
     FormActionContext,
+    GetTriggerKeywordsOption,
     GetWidgetSnapshotsOption,
     GetWidgetSnapshotsResult,
     LogLevel,
@@ -526,6 +527,21 @@ def fraction(value: Any) -> float:
 
 def widget_query_id(query: str) -> str:
     return f"open_query:{query}"
+
+
+def trigger_query(keyword: str, suffix: str = "") -> str:
+    """Build a plugin query using the user's effective trigger keyword.
+
+    A bare keyword must keep its trailing space so Wox treats it as a directed
+    query rather than the trigger keyword alone.
+    """
+    keyword = keyword.strip()
+    suffix = suffix.strip()
+    if not keyword:
+        return suffix
+    if not suffix:
+        return f"{keyword} "
+    return f"{keyword} {suffix}"
 
 
 _BINARY_BYTE_UNITS = (
@@ -1291,13 +1307,27 @@ class ArgusPlugin(Plugin):
     def _widget_action(self, action_id: str, title_key: str) -> WidgetAction:
         return {"Id": action_id, "Title": f"i18n:{title_key}"}
 
-    def _widget_query_action(self, query: str) -> WidgetAction:
-        action_id = widget_query_id(query)
-        if query == "argus":
+    async def _effective_trigger_keyword(self, ctx: Context, query: Query | None = None) -> str:
+        keyword = (query.trigger_keyword if query is not None else "").strip()
+        if keyword and keyword != "*":
+            return keyword
+        try:
+            result = await self.api.get_trigger_keywords(ctx, GetTriggerKeywordsOption())
+        except Exception:  # noqa: BLE001 - query actions degrade gracefully without a keyword
+            return ""
+        for candidate in result.trigger_keywords:
+            candidate = str(candidate or "").strip()
+            if candidate and candidate != "*":
+                return candidate
+        return ""
+
+    def _widget_query_action(self, keyword: str, suffix: str = "") -> WidgetAction:
+        action_id = widget_query_id(trigger_query(keyword, suffix))
+        if not suffix.strip():
             return self._widget_action(action_id, "widget.action.open_overview")
-        if query.startswith("argus pid "):
+        if suffix.startswith("pid "):
             return self._widget_action(action_id, "action.view_details")
-        if query.startswith("argus trend "):
+        if suffix.startswith("trend "):
             return self._widget_action(action_id, "widget.action.open_trend")
         return self._widget_action(action_id, "widget.action.open_sorted")
 
@@ -1331,7 +1361,13 @@ class ArgusPlugin(Plugin):
             "UpdatedAtMs": int(time.time() * 1000),
         }
 
-    async def _widget_overview_snapshot(self, ctx: Context, tr: Translator, instance_id: str) -> WidgetSnapshot:
+    async def _widget_overview_snapshot(
+        self,
+        ctx: Context,
+        tr: Translator,
+        instance_id: str,
+        keyword: str,
+    ) -> WidgetSnapshot:
         overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
         gauges: list[WidgetMetric] = []
 
@@ -1393,7 +1429,7 @@ class ArgusPlugin(Plugin):
         open_action = await self._widget_open_argus_action(ctx)
         if open_action is not None:
             actions.append(open_action)
-        overview_action = self._widget_query_action("argus")
+        overview_action = self._widget_query_action(keyword)
         actions.append(overview_action)
         return {
             "InstanceId": instance_id,
@@ -1443,9 +1479,25 @@ class ArgusPlugin(Plugin):
         tr: Translator,
         instance_id: str,
         settings: dict[str, Any],
+        keyword: str,
     ) -> WidgetSnapshot:
         overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
         metrics_by_key: dict[str, list[WidgetMetric]] = {}
+        cpu_query_action = self._widget_query_action(keyword, "cpu")
+        memory_query_action = self._widget_query_action(keyword, "mem")
+        gpu_query_action = self._widget_query_action(keyword, "gpu")
+        disk_query_action = self._widget_query_action(keyword, "disk")
+        network_query_action = self._widget_query_action(keyword, "net")
+        query_actions = {
+            action["Id"]: action
+            for action in (
+                cpu_query_action,
+                memory_query_action,
+                gpu_query_action,
+                disk_query_action,
+                network_query_action,
+            )
+        }
 
         def add_metric(metric_key: str, metric: WidgetMetric) -> None:
             metrics_by_key.setdefault(metric_key, []).append(metric)
@@ -1457,7 +1509,7 @@ class ArgusPlugin(Plugin):
             cpu_details.append(fmt_quantity(cpu.get("packageCelsius"), "celsius"))
         if cpu.get("clockMHz"):
             cpu_details.append(fmt_quantity(cpu.get("clockMHz"), "megahertz"))
-        cpu_action = widget_query_id("argus cpu")
+        cpu_action = cpu_query_action["Id"]
         add_metric(
             "cpu",
             {
@@ -1519,7 +1571,7 @@ class ArgusPlugin(Plugin):
 
         memory = overview.get("memory") or {}
         memory_usage = _num(memory.get("usedPercent"))
-        memory_action = widget_query_id("argus mem")
+        memory_action = memory_query_action["Id"]
         add_metric(
             "memory",
             {
@@ -1556,7 +1608,7 @@ class ArgusPlugin(Plugin):
             )
 
         gpus = [gpu for gpu in overview.get("gpus") or [] if isinstance(gpu, dict)]
-        gpu_action = widget_query_id("argus gpu")
+        gpu_action = gpu_query_action["Id"]
         multiple_gpus = len(gpus) > 1
         for gpu_index, gpu in enumerate(gpus):
             id_suffix = "" if gpu_index == 0 else f"_{gpu_index}"
@@ -1636,7 +1688,7 @@ class ArgusPlugin(Plugin):
         disks = [d for d in overview.get("disks") or [] if isinstance(d, dict)]
         disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
         disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
-        disk_action = widget_query_id("argus disk")
+        disk_action = disk_query_action["Id"]
         disk_read_label = await tr.text("widget.stats.disk_read")
         disk_read_value, disk_read_unit = split_kibps(disk_read)
         add_metric(
@@ -1667,7 +1719,7 @@ class ArgusPlugin(Plugin):
         adapters = [n for n in overview.get("networkAdapters") or [] if isinstance(n, dict)]
         net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
         net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
-        network_action = widget_query_id("argus net")
+        network_action = network_query_action["Id"]
         network_receive_label = await tr.text("widget.stats.network_receive")
         network_receive_value, network_receive_unit = split_kibps(net_rx)
         add_metric(
@@ -1754,16 +1806,16 @@ class ArgusPlugin(Plugin):
         if open_action is not None:
             actions.append(open_action)
         action_ids = {action["Id"] for action in actions}
-        overview_action = self._widget_query_action("argus")
+        overview_action = self._widget_query_action(keyword)
         if overview_action["Id"] not in action_ids:
             actions.append(overview_action)
             action_ids.add(overview_action["Id"])
         for metric in metrics:
             for action_id in metric.get("ActionIds") or []:
-                if not action_id.startswith("open_query:") or action_id in action_ids:
+                action = query_actions.get(action_id)
+                if action is None or action_id in action_ids:
                     continue
-                query = action_id.split(":", 1)[1]
-                actions.append(self._widget_query_action(query))
+                actions.append(action)
                 action_ids.add(action_id)
 
         return {
@@ -1803,12 +1855,12 @@ class ArgusPlugin(Plugin):
         tr: Translator,
         instance_id: str,
         settings: dict[str, Any],
+        keyword: str,
     ) -> WidgetSnapshot:
         sort_by, query_token, limit = self._widget_process_settings(settings)
         answer = await self._call(ctx, "list_processes", {"sortBy": sort_by, "limit": limit}, cache_ttl=1.0)
         rows = [row for row in answer.get("processes") or [] if isinstance(row, dict)]
-        list_query = f"argus {query_token}"
-        list_action = self._widget_query_action(list_query)
+        list_action = self._widget_query_action(keyword, query_token)
         actions: list[WidgetAction] = []
         open_action = await self._widget_open_argus_action(ctx)
         if open_action is not None:
@@ -1823,7 +1875,7 @@ class ArgusPlugin(Plugin):
             description = str(row.get("description") or "")
             if description and description.lower() != name.lower():
                 subtitle_parts.append(description)
-            item_action = self._widget_query_action(f"argus pid {pid}")
+            item_action = self._widget_query_action(keyword, f"pid {pid}")
             actions.append(item_action)
             items.append(
                 {
@@ -1869,6 +1921,7 @@ class ArgusPlugin(Plugin):
         tr: Translator,
         instance_id: str,
         settings: dict[str, Any],
+        keyword: str,
     ) -> WidgetSnapshot:
         range_token, metric = self._widget_history_settings(settings)
         now = datetime.now().astimezone()
@@ -1877,7 +1930,7 @@ class ArgusPlugin(Plugin):
             parsed = (now - timedelta(hours=24), now, "history.range.24h", "24h")
         start, end, range_label, canonical_range = parsed
         metric_label = await tr.text(TREND_METRIC_LABEL_KEYS.get(metric, "resource.cpu"))
-        trend_action = self._widget_query_action(f"argus trend {canonical_range} {metric}")
+        trend_action = self._widget_query_action(keyword, f"trend {canonical_range} {metric}")
         actions: list[WidgetAction] = []
         open_action = await self._widget_open_argus_action(ctx)
         if open_action is not None:
@@ -1969,6 +2022,7 @@ class ArgusPlugin(Plugin):
         option: GetWidgetSnapshotsOption,
     ) -> GetWidgetSnapshotsResult:
         tr = Translator(self.api, ctx)
+        keyword = await self._effective_trigger_keyword(ctx)
         snapshots: list[WidgetSnapshot] = []
         for instance in option.get("Instances") or []:
             instance_id = str(instance.get("InstanceId") or "")
@@ -1976,13 +2030,13 @@ class ArgusPlugin(Plugin):
             settings = instance.get("Settings") or {}
             try:
                 if widget_id == WIDGET_OVERVIEW_ID:
-                    snapshot = await self._widget_overview_snapshot(ctx, tr, instance_id)
+                    snapshot = await self._widget_overview_snapshot(ctx, tr, instance_id, keyword)
                 elif widget_id == WIDGET_STATS_ID:
-                    snapshot = await self._widget_stats_snapshot(ctx, tr, instance_id, settings)
+                    snapshot = await self._widget_stats_snapshot(ctx, tr, instance_id, settings, keyword)
                 elif widget_id == WIDGET_PROCESSES_ID:
-                    snapshot = await self._widget_processes_snapshot(ctx, tr, instance_id, settings)
+                    snapshot = await self._widget_processes_snapshot(ctx, tr, instance_id, settings, keyword)
                 elif widget_id == WIDGET_HISTORY_ID:
-                    snapshot = await self._widget_history_snapshot(ctx, tr, instance_id, settings)
+                    snapshot = await self._widget_history_snapshot(ctx, tr, instance_id, settings, keyword)
                 else:
                     snapshot = await self._widget_failure_snapshot(
                         ctx,
@@ -2018,8 +2072,8 @@ class ArgusPlugin(Plugin):
                     return {"Success": False}
                 return {"Success": True}
             if action_id.startswith("open_query:"):
-                query_text = action_id.split(":", 1)[1].strip()
-                if query_text:
+                query_text = action_id.split(":", 1)[1]
+                if query_text.strip():
                     await self.api.change_query(
                         ctx,
                         ChangeQueryParam(query_type=QueryType.INPUT, query_text=query_text),
@@ -2169,35 +2223,36 @@ class ArgusPlugin(Plugin):
 
     async def query(self, ctx: Context, query: Query) -> QueryResponse:
         tr = Translator(self.api, ctx)
+        keyword = await self._effective_trigger_keyword(ctx, query)
         mode, argument = parse_query(query.command, query.search)
         try:
             if mode == "help":
-                results = await self._help_results(tr)
+                results = await self._help_results(tr, keyword)
             elif mode == "overview":
-                results = await self._overview_results(ctx, tr)
+                results = await self._overview_results(ctx, tr, keyword)
             elif mode.startswith("sort:"):
-                results = await self._process_results(ctx, tr, mode.split(":", 1)[1], argument)
+                results = await self._process_results(ctx, tr, mode.split(":", 1)[1], argument, keyword)
             elif mode == "search":
-                results = await self._process_results(ctx, tr, "cpu", argument, search=True)
+                results = await self._process_results(ctx, tr, "cpu", argument, search=True, keyword=keyword)
             elif mode == "pid":
-                results = await self._pid_results(ctx, tr, argument)
+                results = await self._pid_results(ctx, tr, argument, keyword)
             elif mode == "history":
-                results = await self._history_results(ctx, tr, argument)
+                results = await self._history_results(ctx, tr, argument, keyword)
             elif mode == "trend":
-                results = await self._trend_results(ctx, tr, argument)
+                results = await self._trend_results(ctx, tr, argument, keyword)
             elif mode == "services":
-                results = await self._service_results(ctx, tr, argument)
+                results = await self._service_results(ctx, tr, argument, keyword)
             elif mode == "group":
-                results = await self._group_results(ctx, tr, argument)
+                results = await self._group_results(ctx, tr, argument, keyword)
             elif mode == "startup":
                 results = await self._startup_results(ctx, tr, argument)
             else:
-                results = await self._help_results(tr)
+                results = await self._help_results(tr, keyword)
         except ArgusError as exc:
-            results = await self._error_results(ctx, tr, exc)
+            results = await self._error_results(ctx, tr, exc, keyword)
         except Exception as exc:  # noqa: BLE001 - never leave the user with an empty list
             await self.api.log(ctx, LogLevel.ERROR, f"argus plugin query failed: {exc!r}")
-            results = await self._error_results(ctx, tr, ArgusError("internal_error", error=str(exc)))
+            results = await self._error_results(ctx, tr, ArgusError("internal_error", error=str(exc)), keyword)
         if mode == "pid":
             ratio = DETAIL_PREVIEW_WIDTH_RATIO
         elif mode == "trend":
@@ -2224,7 +2279,7 @@ class ArgusPlugin(Plugin):
             return await tr.text(key, **err.params)
         return err.raw_message or str(err)
 
-    async def _error_results(self, ctx: Context, tr: Translator, err: ArgusError) -> list[Result]:
+    async def _error_results(self, ctx: Context, tr: Translator, err: ArgusError, keyword: str) -> list[Result]:
         lowered = (err.raw_message or "").lower()
         if "not running" in lowered:
             title = await tr.text("error.title.argus_not_running")
@@ -2254,7 +2309,7 @@ class ArgusPlugin(Plugin):
             actions.append(await self._open_argus_action(tr, executable))
         except ArgusError:
             pass
-        actions.append(self._change_query_action("view_help", await tr.text("action.view_help"), "argus help"))
+        actions.append(self._change_query_action("view_help", await tr.text("action.view_help"), trigger_query(keyword, "help")))
         return [
             Result(
                 title=title,
@@ -2266,42 +2321,39 @@ class ArgusPlugin(Plugin):
             )
         ]
 
-    async def _help_results(self, tr: Translator) -> list[Result]:
+    async def _help_results(self, tr: Translator, keyword: str) -> list[Result]:
         rows = [
-            ("argus", "help.overview"),
-            ("argus chrome", "help.search"),
-            ("argus cpu / mem / gpu / disk / net", "help.sort"),
-            ("argus pid 1234", "help.pid"),
-            ("argus history", "help.history"),
-            ("argus trend", "help.trend"),
-            ("argus services", "help.services"),
-            ("argus group", "help.group"),
-            ("argus startup", "help.startup"),
+            ("", "help.overview"),
+            ("chrome", "help.search"),
+            ("cpu / mem / gpu / disk / net", "help.sort"),
+            ("pid 1234", "help.pid"),
+            ("history", "help.history"),
+            ("trend", "help.trend"),
+            ("services", "help.services"),
+            ("group", "help.group"),
+            ("startup", "help.startup"),
         ]
         try_it = await tr.text("action.try_it")
         results: list[Result] = []
-        for index, (command, description_key) in enumerate(rows):
-            example = command.split(" / ")[0]
+        for index, (suffix, description_key) in enumerate(rows):
+            example_suffix = suffix.split(" / ")[0]
+            if example_suffix.startswith("pid "):
+                example_suffix = "cpu"
+            title = f"{keyword} {suffix}".strip() if keyword else suffix
             results.append(
                 Result(
-                    title=command,
+                    title=title,
                     sub_title=await tr.text(description_key),
                     icon=icon(),
                     score=1000 - index,
-                    actions=[
-                        self._change_query_action(
-                            "try_it",
-                            try_it,
-                            example if example != "argus pid 1234" else "argus cpu",
-                        )
-                    ],
+                    actions=[self._change_query_action("try_it", try_it, trigger_query(keyword, example_suffix))],
                 )
             )
         return results
 
     # -- overview ------------------------------------------------------------
 
-    async def _overview_results(self, ctx: Context, tr: Translator) -> list[Result]:
+    async def _overview_results(self, ctx: Context, tr: Translator, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         overview = await self._call(ctx, "get_overview", {}, cache_ttl=1.0)
         top = await self._call(
@@ -2366,7 +2418,7 @@ class ArgusPlugin(Plugin):
                 group=group_overview,
                 group_score=100,
                 preview=markdown_preview(cpu_preview, hidden=True),
-                actions=[open_argus, await sort_action("sort_cpu", "resource.cpu", "argus cpu")],
+                actions=[open_argus, await sort_action("sort_cpu", "resource.cpu", trigger_query(keyword, "cpu"))],
             )
         )
 
@@ -2395,7 +2447,7 @@ class ArgusPlugin(Plugin):
                 group=group_overview,
                 group_score=100,
                 tails=memory_tails,
-                actions=[open_argus, await sort_action("sort_memory", "resource.memory", "argus mem")],
+                actions=[open_argus, await sort_action("sort_memory", "resource.memory", trigger_query(keyword, "mem"))],
             )
         )
 
@@ -2417,7 +2469,7 @@ class ArgusPlugin(Plugin):
                     icon=icon(),
                     group=group_overview,
                     group_score=100,
-                    actions=[open_argus, await sort_action("sort_gpu", "resource.gpu", "argus gpu")],
+                    actions=[open_argus, await sort_action("sort_gpu", "resource.gpu", trigger_query(keyword, "gpu"))],
                 )
             )
 
@@ -2475,7 +2527,7 @@ class ArgusPlugin(Plugin):
                 group=group_overview,
                 group_score=100,
                 preview=markdown_preview(await tr.text("overview.disk.preview", lines=disk_lines or no_data), hidden=True),
-                actions=[open_argus, await sort_action("sort_disk", "resource.disk", "argus disk")],
+                actions=[open_argus, await sort_action("sort_disk", "resource.disk", trigger_query(keyword, "disk"))],
             )
         )
 
@@ -2516,7 +2568,7 @@ class ArgusPlugin(Plugin):
                 group=group_overview,
                 group_score=100,
                 preview=markdown_preview(await tr.text("overview.network.preview", lines=net_lines or no_data), hidden=True),
-                actions=[open_argus, await sort_action("sort_network", "resource.network", "argus net")],
+                actions=[open_argus, await sort_action("sort_network", "resource.network", trigger_query(keyword, "net"))],
             )
         )
 
@@ -2560,7 +2612,7 @@ class ArgusPlugin(Plugin):
                     self._change_query_action(
                         "history_yesterday",
                         await tr.text("action.view_yesterday_history"),
-                        "argus history",
+                        trigger_query(keyword, "history"),
                     ),
                 ],
             )
@@ -2575,6 +2627,7 @@ class ArgusPlugin(Plugin):
                     detail=None,
                     executable=executable,
                     confirm=confirm,
+                    keyword=keyword,
                     group=group_top,
                     group_score=90,
                 )
@@ -2589,6 +2642,7 @@ class ArgusPlugin(Plugin):
         tr: Translator,
         sort: str,
         name_filter: str,
+        keyword: str,
         search: bool = False,
     ) -> list[Result]:
         executable = await self._executable(ctx)
@@ -2626,6 +2680,7 @@ class ArgusPlugin(Plugin):
                 detail=details.get(int(row.get("pid") or 0)),
                 executable=executable,
                 confirm=confirm,
+                keyword=keyword,
                 group=group,
                 group_score=100,
                 tail_mode=sort,
@@ -2728,6 +2783,7 @@ class ArgusPlugin(Plugin):
         detail: dict[str, Any] | None,
         executable: str,
         confirm: bool,
+        keyword: str,
         group: str = "",
         group_score: float = 0,
         tail_mode: str = "cpu",
@@ -2752,7 +2808,7 @@ class ArgusPlugin(Plugin):
 
         result_icon = WoxImage(image_type=WoxImageType.FILE_ICON, image_data=path) if path_is_openable(path) else icon()
         actions: list[ResultAction] = [await self._open_argus_action(tr, executable)]
-        actions.append(self._change_query_action("details", await tr.text("action.view_details"), f"argus pid {pid}"))
+        actions.append(self._change_query_action("details", await tr.text("action.view_details"), trigger_query(keyword, f"pid {pid}")))
         actions.append(self._copy_action("copy_pid", await tr.text("action.copy_pid"), str(pid)))
         if path:
             actions.append(self._copy_action("copy_path", await tr.text("action.copy_path"), path))
@@ -2883,7 +2939,7 @@ class ArgusPlugin(Plugin):
             lines.append(await tr.text("process.preview.state", states=separator.join(states)))
         return "\n".join(lines)
 
-    async def _pid_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+    async def _pid_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         text = argument.strip()
         if not text.isdigit():
@@ -2894,7 +2950,7 @@ class ArgusPlugin(Plugin):
                     sub_title=await tr.text("pid.prompt_subtitle"),
                     icon=icon(),
                     score=1000,
-                    actions=[self._change_query_action("sort_cpu", sort_cpu, "argus cpu")],
+                    actions=[self._change_query_action("sort_cpu", sort_cpu, trigger_query(keyword, "cpu"))],
                 )
             ]
         pid = int(text)
@@ -2921,6 +2977,7 @@ class ArgusPlugin(Plugin):
             detail=detail,
             executable=executable,
             confirm=confirm,
+            keyword=keyword,
             tail_mode="none",
             preview_hidden=False,
         )
@@ -3053,11 +3110,11 @@ class ArgusPlugin(Plugin):
             lines.append(await tr.text("history.process.preview.range", range=fmt_time_range(first_seen, last_seen)))
         return "\n".join(lines)
 
-    async def _history_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+    async def _history_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         kind, moment, parsed_range, sort_by = parse_history_argument(argument)
         if kind == "moment" and moment is not None:
-            return await self._history_moment_results(ctx, tr, executable, moment)
+            return await self._history_moment_results(ctx, tr, executable, moment, keyword)
         if kind != "range" or parsed_range is None:
             return [
                 Result(
@@ -3069,7 +3126,7 @@ class ArgusPlugin(Plugin):
                         self._change_query_action(
                             "history_yesterday",
                             await tr.text("action.view_yesterday"),
-                            "argus history yesterday",
+                            trigger_query(keyword, "history yesterday"),
                         )
                     ],
                 )
@@ -3112,7 +3169,7 @@ class ArgusPlugin(Plugin):
                 self._change_query_action(
                     f"history_sort_{sort_key}",
                     await tr.text("action.history_sort", resource=sort_label),
-                    f"argus history {range_token} {HISTORY_SORT_QUERY_TOKENS[sort_key]}",
+                    trigger_query(keyword, f"history {range_token} {HISTORY_SORT_QUERY_TOKENS[sort_key]}"),
                 )
             )
         summary_actions.extend(
@@ -3120,12 +3177,12 @@ class ArgusPlugin(Plugin):
                 self._change_query_action(
                     "history_today",
                     await tr.text("action.view_today"),
-                    "argus history today",
+                    trigger_query(keyword, "history today"),
                 ),
                 self._change_query_action(
                     "history_7d",
                     await tr.text("action.view_last_7_days"),
-                    "argus history 7d",
+                    trigger_query(keyword, "history 7d"),
                 ),
             ]
         )
@@ -3165,7 +3222,7 @@ class ArgusPlugin(Plugin):
                     tails=history_tails,
                     preview=markdown_preview(await self._history_process_preview(tr, row), hidden=True),
                     actions=[
-                        self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
+                        self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, name)),
                         self._copy_action("copy_program_name", copy_program_name, name),
                         open_argus,
                     ],
@@ -3229,7 +3286,7 @@ class ArgusPlugin(Plugin):
             score -= 1
         return results
 
-    async def _trend_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+    async def _trend_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         open_argus = await self._open_argus_action(tr, executable)
         parsed, metric_input, valid = parse_trend_argument(argument)
@@ -3242,7 +3299,7 @@ class ArgusPlugin(Plugin):
                     score=1000,
                     actions=[
                         open_argus,
-                        self._change_query_action("trend_default", await tr.text("action.try_it"), "argus trend"),
+                        self._change_query_action("trend_default", await tr.text("action.try_it"), trigger_query(keyword, "trend")),
                     ],
                 )
             ]
@@ -3269,7 +3326,7 @@ class ArgusPlugin(Plugin):
                     score=1000,
                     actions=[
                         open_argus,
-                        self._change_query_action("trend_default", await tr.text("action.try_it"), "argus trend cpu"),
+                        self._change_query_action("trend_default", await tr.text("action.try_it"), trigger_query(keyword, "trend cpu")),
                     ],
                 )
             ]
@@ -3370,7 +3427,7 @@ class ArgusPlugin(Plugin):
                     self._change_query_action(
                         "view_history_processes",
                         await tr.text("action.view_history_processes"),
-                        f"argus history {range_token}",
+                        trigger_query(keyword, f"history {range_token}"),
                     ),
                 ],
             )
@@ -3478,6 +3535,7 @@ class ArgusPlugin(Plugin):
         tr: Translator,
         executable: str,
         moment: datetime,
+        keyword: str,
     ) -> list[Result]:
         limit = await self._limit(ctx)
         answer = await self._call(
@@ -3589,7 +3647,7 @@ class ArgusPlugin(Plugin):
                     tails=moment_tails,
                     preview=markdown_preview(await self._history_moment_process_preview(tr, row), hidden=True),
                     actions=[
-                        self._change_query_action("search_same_name", search_same_name, f"argus {name}"),
+                        self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, name)),
                         open_argus,
                     ],
                 )
@@ -3612,7 +3670,7 @@ class ArgusPlugin(Plugin):
                         group=group_most,
                         group_score=70,
                         actions=[
-                            self._change_query_action("search_same_name", search_same_name, f"argus {most_name}"),
+                            self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, most_name)),
                             open_argus,
                         ],
                     )
@@ -3622,7 +3680,7 @@ class ArgusPlugin(Plugin):
 
     # -- services and startup items ------------------------------------------
 
-    async def _service_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+    async def _service_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         state_filter, name_filter = parse_service_argument(argument)
         limit_setting = await self._limit(ctx)
@@ -3687,7 +3745,7 @@ class ArgusPlugin(Plugin):
             actions: list[ResultAction] = [open_argus]
             actions.append(self._copy_action("copy_service_name", copy_service_name, name))
             if pid:
-                actions.append(self._change_query_action("view_host_process", view_host_process, f"argus pid {pid}"))
+                actions.append(self._change_query_action("view_host_process", view_host_process, trigger_query(keyword, f"pid {pid}")))
             if path:
                 actions.append(self._copy_action("copy_path", copy_path, path))
                 if path_is_openable(path):
@@ -3715,7 +3773,7 @@ class ArgusPlugin(Plugin):
             )
         return results
 
-    async def _group_results(self, ctx: Context, tr: Translator, argument: str) -> list[Result]:
+    async def _group_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         sort_by, name_filter = parse_group_argument(argument)
         limit = await self._limit(ctx)
@@ -3767,7 +3825,7 @@ class ArgusPlugin(Plugin):
             if row.get("networkKiBps") is not None:
                 preview_lines.append(await tr.text("process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
             preview_lines.extend(["", await tr.text("group.preview_hint")])
-            query_text = f"argus {name}" if sort_by == "cpu" else f"argus {sort_token} {name}"
+            query_text = trigger_query(keyword, name if sort_by == "cpu" else f"{sort_token} {name}")
             results.append(
                 Result(
                     title=name,

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from wox_plugin import ActionContext, Context, Query, QueryEnv, QueryType, Selection
+from wox_plugin import ActionContext, Context, GetTriggerKeywordsResult, Query, QueryEnv, QueryType, Selection
 
 from src.main import (
     ArgusError,
@@ -235,6 +235,7 @@ class FakeApi:
         self.copied: list[str] = []
         self.toasts: list[str] = []
         self.changed_queries: list[str] = []
+        self.trigger_keywords: list[str] = ["argus"]
 
     def tr(self, key: str, **params: Any) -> str:
         text = self.translations.get(key, key)
@@ -254,6 +255,9 @@ class FakeApi:
 
     async def show_toast_msg(self, ctx: Any, option: Any) -> None:
         self.toasts.append(option.message)
+
+    async def get_trigger_keywords(self, ctx: Any, option: Any) -> GetTriggerKeywordsResult:
+        return GetTriggerKeywordsResult(trigger_keywords=list(self.trigger_keywords))
 
     async def change_query(self, ctx: Any, param: Any) -> None:
         self.changed_queries.append(param.query_text or "")
@@ -424,14 +428,14 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
     return plugin, api, calls
 
 
-def run_query(plugin: ArgusPlugin, search: str, command: str = "") -> Any:
+def run_query(plugin: ArgusPlugin, search: str, command: str = "", trigger_keyword: str = "argus") -> Any:
     query = Query(
         id="test",
         type=QueryType.INPUT,
         env=QueryEnv(),
-        raw_query=f"argus {command} {search}".strip(),
+        raw_query=f"{trigger_keyword} {command} {search}".strip(),
         selection=Selection(),
-        trigger_keyword="argus",
+        trigger_keyword=trigger_keyword,
         command=command,
         search=search,
     )
@@ -1140,6 +1144,87 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(response.results[0].sub_title, api.tr("error.subtitle.executable_missing"))
         self.assertIn(api.tr("error.executable_missing_message"), response.results[0].preview.preview_data)
 
+    def test_help_try_it_queries(self) -> None:
+        plugin, api, _ = make_plugin()
+        response = run_query(plugin, "", command="help")
+        expected = [
+            "argus ",
+            "argus chrome",
+            "argus cpu",
+            "argus cpu",
+            "argus history",
+            "argus trend",
+            "argus services",
+            "argus group",
+            "argus startup",
+        ]
+        self.assertEqual(len(response.results), len(expected))
+        for result, query_text in zip(response.results, expected):
+            action = result.actions[0]
+            assert action.action is not None
+            asyncio.run(action.action(Context.new(), ActionContext()))
+            self.assertEqual(api.changed_queries[-1], query_text)
+
+    def test_custom_trigger_keyword_queries(self) -> None:
+        plugin, api, _ = make_plugin()
+        keyword = "au"
+        api.trigger_keywords = [keyword]
+
+        def run_action(result: Any, action_id: str | None = None) -> str:
+            action = next(action for action in result.actions if action_id is None or action.id == action_id)
+            assert action.action is not None
+            asyncio.run(action.action(Context.new(), ActionContext()))
+            return api.changed_queries[-1]
+
+        help_response = run_query(plugin, "", command="help", trigger_keyword=keyword)
+        self.assertEqual(
+            [result.title for result in help_response.results],
+            [
+                keyword,
+                f"{keyword} chrome",
+                f"{keyword} cpu / mem / gpu / disk / net",
+                f"{keyword} pid 1234",
+                f"{keyword} history",
+                f"{keyword} trend",
+                f"{keyword} services",
+                f"{keyword} group",
+                f"{keyword} startup",
+            ],
+        )
+        self.assertEqual(run_action(help_response.results[0]), f"{keyword} ")
+
+        overview = run_query(plugin, "", trigger_keyword=keyword)
+        self.assertEqual(run_action(overview.results[0], "sort_cpu"), f"{keyword} cpu")
+        history_result = next(
+            result
+            for result in overview.results
+            if any(action.id == "history_yesterday" for action in result.actions)
+        )
+        self.assertEqual(run_action(history_result, "history_yesterday"), f"{keyword} history")
+
+        search = run_query(plugin, "chrome", trigger_keyword=keyword)
+        self.assertEqual(run_action(search.results[0], "details"), f"{keyword} pid 4242")
+
+        pid_prompt = run_query(plugin, "bad", command="pid", trigger_keyword=keyword)
+        self.assertEqual(run_action(pid_prompt.results[0]), f"{keyword} cpu")
+
+        invalid_history = run_query(plugin, "foo", command="history", trigger_keyword=keyword)
+        self.assertEqual(run_action(invalid_history.results[0]), f"{keyword} history yesterday")
+
+        invalid_trend = run_query(plugin, "7d cpu extra", command="trend", trigger_keyword=keyword)
+        self.assertEqual(run_action(invalid_trend.results[0], "trend_default"), f"{keyword} trend")
+
+        grouped = run_query(plugin, "", command="group", trigger_keyword=keyword)
+        self.assertEqual(run_action(grouped.results[0], "search_same_name"), f"{keyword} chrome.exe")
+
+        async def failing(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError("query_rejected", raw_message="Argus is not running.")
+
+        plugin.call_override = failing
+        plugin._cache.clear()
+        failure = run_query(plugin, "", trigger_keyword=keyword)
+        self.assertEqual(run_action(failure.results[0], "view_help"), f"{keyword} help")
+
     def test_queries_localize_in_both_locales(self) -> None:
         for locale in ("en_US", "zh_CN"):
             with self.subTest(locale=locale):
@@ -1349,7 +1434,7 @@ class TestWidgets(unittest.TestCase):
         overview_action_ids = {action["Id"] for action in overview["Actions"]}
         self.assertTrue(set(overview["CardActionIds"]).issubset(overview_action_ids))
         self.assertIn("open_argus", overview_action_ids)
-        self.assertIn("open_query:argus", overview_action_ids)
+        self.assertIn("open_query:argus ", overview_action_ids)
 
         wide = snapshots[1]
         wide_ids = [metric["Id"] for metric in wide["Stats"]]
@@ -1665,6 +1750,34 @@ class TestWidgets(unittest.TestCase):
         self.assertEqual(api.changed_queries, ["argus cpu"])
         self.assertFalse(self._action(plugin, "nope")["Success"])
         self.assertFalse(self._action(plugin, "open_query:")["Success"])
+
+    def test_widget_actions_use_effective_trigger_keyword(self) -> None:
+        plugin, api, _calls = make_plugin()
+        keyword = "au"
+        api.trigger_keywords = ["*", keyword]
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {"InstanceId": "st", "WidgetId": "argus-stats", "Settings": {}},
+                {"InstanceId": "tp", "WidgetId": "argus-top-processes", "Settings": {}},
+                {"InstanceId": "hi", "WidgetId": "argus-history", "Settings": {"range": "7d", "metric": "disk"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        self.assertIn(f"open_query:{keyword} ", {action["Id"] for action in snapshots["ov"]["Actions"]})
+        stats_ids = {action["Id"] for action in snapshots["st"]["Actions"]}
+        for suffix in ("", "cpu", "mem", "gpu", "disk", "net"):
+            expected = f"open_query:{keyword} " if not suffix else f"open_query:{keyword} {suffix}"
+            self.assertIn(expected, stats_ids)
+        self.assertIn(f"open_query:{keyword} pid 4242", {action["Id"] for action in snapshots["tp"]["Actions"]})
+        self.assertIn(
+            f"open_query:{keyword} trend 7d disk",
+            {action["Id"] for action in snapshots["hi"]["Actions"]},
+        )
+
+        self.assertTrue(self._action(plugin, f"open_query:{keyword} ", "argus-overview")["Success"])
+        self.assertEqual(api.changed_queries, [f"{keyword} "])
 
     def test_open_argus_launches_detached(self) -> None:
         plugin, api, _calls = make_plugin()
