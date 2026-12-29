@@ -170,6 +170,27 @@ TREND_KEY_LABEL_KEYS = {
     "netSend": "label.send",
 }
 
+PROCESS_HISTORY_METRIC_ALIASES = {
+    "cpu": "cpu",
+    "mem": "memory",
+    "memory": "memory",
+    "disk": "disk",
+    "net": "network",
+    "network": "network",
+    "gpu": "gpu",
+    "npu": "npu",
+}
+PROCESS_HISTORY_METRICS = ("cpu", "memory", "disk", "network", "gpu", "npu")
+PROCESS_HISTORY_POINTS = 24
+PROCESS_HISTORY_SERIES = {
+    "cpu": ("cpuPercent", "resource.cpu", "percent"),
+    "memory": ("memoryMiB", "resource.memory", "mib"),
+    "disk": ("diskKiBps", "resource.disk", "kibps"),
+    "network": ("networkKiBps", "resource.network", "kibps"),
+    "gpu": ("gpuPercent", "resource.gpu", "percent"),
+    "npu": ("npuPercent", "resource.npu", "percent"),
+}
+
 SERVICE_STATE_ALIASES = {
     "all": "all",
     "running": "running",
@@ -1207,6 +1228,32 @@ def parse_service_argument(argument: str) -> tuple[str, str]:
         name_filter = parts[1].strip() if len(parts) > 1 else ""
         return state, name_filter
     return "all", argument.strip()
+
+
+def parse_process_history_argument(
+    argument: str,
+    now: datetime | None = None,
+) -> tuple[tuple[datetime, datetime, str, str] | None, list[str], bool]:
+    """Parse `[range] [metrics...]` for `pid <pid> history`."""
+    now = now or datetime.now().astimezone()
+    range_token = ""
+    metrics: list[str] = []
+    for token in argument.split():
+        lowered = token.lower()
+        if lowered in PROCESS_HISTORY_METRIC_ALIASES:
+            metric = PROCESS_HISTORY_METRIC_ALIASES[lowered]
+            if metric not in metrics:
+                metrics.append(metric)
+        elif parse_history_range(token, now) is not None and not range_token:
+            range_token = lowered
+        else:
+            return None, [], False
+    parsed = parse_history_range(range_token, now, default="24h")
+    if parsed is None:
+        return None, [], False
+    if not metrics:
+        metrics = ["cpu", "memory"]
+    return parsed, metrics, True
 
 
 def parse_group_argument(argument: str) -> tuple[str, str]:
@@ -2916,6 +2963,13 @@ class ArgusPlugin(Plugin):
         result_icon = WoxImage(image_type=WoxImageType.FILE_ICON, image_data=path) if path_is_openable(path) else icon()
         actions: list[ResultAction] = [await self._open_argus_action(tr, executable)]
         actions.append(self._change_query_action("details", await tr.text("action.view_details"), trigger_query(keyword, f"pid {pid}")))
+        actions.append(
+            self._change_query_action(
+                "view_process_history",
+                await tr.text("action.view_process_history"),
+                trigger_query(keyword, f"pid {pid} history"),
+            )
+        )
         actions.append(self._copy_action("copy_pid", await tr.text("action.copy_pid"), str(pid)))
         if path:
             actions.append(self._copy_action("copy_path", await tr.text("action.copy_path"), path))
@@ -3055,9 +3109,252 @@ class ArgusPlugin(Plugin):
             lines.append(await tr.text("process.preview.state", states=separator.join(states)))
         return "\n".join(lines)
 
+    async def _process_history_error_result(
+        self,
+        tr: Translator,
+        executable: str,
+        err: ArgusError,
+        keyword: str,
+    ) -> Result | None:
+        lowered = (err.raw_message or "").lower()
+        if "nothing was recorded in this range" in lowered:
+            title = await tr.text("pid.history.no_history_title")
+            subtitle = await tr.text("pid.history.no_history_subtitle")
+        elif "is not in the history of this range" in lowered:
+            title = await tr.text("pid.history.not_recorded_title")
+            subtitle = await tr.text("pid.history.not_recorded_subtitle")
+        elif err.code == "rpc_error" and "unknown tool" in lowered:
+            title = await tr.text("pid.history.unsupported_title")
+            subtitle = await tr.text("pid.history.unsupported_subtitle")
+        else:
+            return None
+        message = await self._error_message(tr, err)
+        preview = await tr.text(
+            "error.preview_raw",
+            title=md_escape(title),
+            subtitle=md_escape(subtitle),
+            message=md_escape(message),
+        )
+        return Result(
+            title=title,
+            sub_title=subtitle,
+            icon=icon(),
+            score=1000,
+            preview=markdown_preview(preview, hidden=True),
+            actions=[
+                await self._open_argus_action(tr, executable),
+                self._change_query_action("view_help", await tr.text("action.view_help"), trigger_query(keyword, "help")),
+            ],
+        )
+
+    async def _process_history_preview(
+        self,
+        tr: Translator,
+        row: dict[str, Any],
+        metrics: list[str],
+        at: list[str],
+        answer: dict[str, Any],
+    ) -> str:
+        name = str(row.get("name") or await tr.text("generic.unknown_program"))
+        lines = [
+            await tr.text(
+                "history.process.preview.title",
+                name=md_escape(name),
+                pid=row.get("pid") or "—",
+            )
+        ]
+        cpu_avg = _num(row.get("cpuAveragePercent"))
+        cpu_peak = _num(row.get("cpuPeakPercent"))
+        if cpu_avg is not None or cpu_peak is not None:
+            lines.append(
+                await tr.text(
+                    "history.process.preview.cpu",
+                    average=fmt_percent(row.get("cpuAveragePercent")),
+                    peak=fmt_percent(row.get("cpuPeakPercent")),
+                )
+            )
+        if _num(row.get("memoryPeakMiB")) is not None:
+            lines.append(await tr.text("history.process.preview.memory", value=fmt_mib(row.get("memoryPeakMiB"))))
+        if _num(row.get("diskReadMiB")) is not None or _num(row.get("diskWriteMiB")) is not None:
+            lines.append(
+                await tr.text(
+                    "history.process.preview.disk",
+                    read=fmt_mib(row.get("diskReadMiB")),
+                    write=fmt_mib(row.get("diskWriteMiB")),
+                )
+            )
+        if _num(row.get("networkMiB")) is not None:
+            lines.append(await tr.text("history.process.preview.network", value=fmt_mib(row.get("networkMiB"))))
+        gpu_avg = _num(row.get("gpuAveragePercent"))
+        if gpu_avg is not None and gpu_avg > 0:
+            lines.append(await tr.text("history.process.preview.gpu", value=fmt_percent(gpu_avg)))
+        npu_avg = _num(row.get("npuAveragePercent"))
+        if npu_avg is not None and npu_avg > 0:
+            lines.append(await tr.text("history.process.preview.npu", value=fmt_percent(npu_avg)))
+        started = str(row.get("startedAt") or "")
+        if started:
+            lines.append(await tr.text("history.process.preview.started", started=started))
+        first_seen = str(row.get("firstSeen") or "")
+        last_seen = str(row.get("lastSeen") or "")
+        if first_seen or last_seen:
+            lines.append(await tr.text("history.process.preview.range", range=fmt_time_range(first_seen, last_seen)))
+        bucket_text = await format_duration_text(tr, answer.get("bucketSeconds"))
+        lines.append(await tr.text("process.history.preview.bucket", value=bucket_text))
+        series = row.get("series")
+        if not isinstance(series, dict):
+            series = {}
+        for metric in metrics:
+            definition = PROCESS_HISTORY_SERIES.get(metric)
+            if definition is None:
+                continue
+            key, label_key, kind = definition
+            label = await tr.text(label_key)
+            raw_values = series.get(key)
+            values = raw_values if isinstance(raw_values, list) else []
+            unit_suffix = " (%)" if kind == "percent" else ""
+            lines.append("")
+            lines.append(f"**{md_escape(label)}**{unit_suffix}")
+            numeric = [abs(number) for value in values if (number := _num(value)) is not None]
+            scale = max(numeric, default=0) or 1
+            chart_lines: list[str] = []
+            for index, at_text in enumerate(at):
+                raw_value = values[index] if index < len(values) else None
+                number = _num(raw_value)
+                if kind == "percent":
+                    value_text = fmt_quantity(raw_value, "percent")
+                elif kind == "mib":
+                    value_text = fmt_mib(raw_value)
+                else:
+                    value_text = fmt_kibps(raw_value)
+                if number is None:
+                    bar_length = 0
+                else:
+                    bar_length = max(0, min(10, round(10 * (abs(number) / scale))))
+                bar = "█" * bar_length + "░" * (10 - bar_length)
+                chart_lines.append(f"{fmt_iso_time(at_text)} {bar} {value_text}")
+            lines.append("```text")
+            lines.extend(chart_lines or ["—"])
+            lines.append("```")
+        return "\n".join(lines)
+
+    async def _process_history_results(
+        self,
+        ctx: Context,
+        tr: Translator,
+        executable: str,
+        pid: int,
+        parsed_range: tuple[datetime, datetime, str, str],
+        metrics: list[str],
+        keyword: str,
+    ) -> list[Result]:
+        start, end, _label, range_token = parsed_range
+        try:
+            answer = await self._call(
+                ctx,
+                "get_process_history",
+                {
+                    "pid": pid,
+                    "metrics": metrics,
+                    "from": start.isoformat(timespec="seconds"),
+                    "to": end.isoformat(timespec="seconds"),
+                    "points": PROCESS_HISTORY_POINTS,
+                },
+                cache_ttl=30.0,
+            )
+        except ArgusError as exc:
+            mapped = await self._process_history_error_result(tr, executable, exc, keyword)
+            if mapped is not None:
+                return [mapped]
+            raise
+        rows = [row for row in answer.get("processes") or [] if isinstance(row, dict)]
+        open_argus = await self._open_argus_action(tr, executable)
+        if not rows:
+            title = await tr.text("pid.history.no_history_title")
+            subtitle = await tr.text("pid.history.no_history_subtitle")
+            preview = await tr.text(
+                "error.preview_raw",
+                title=md_escape(title),
+                subtitle=md_escape(subtitle),
+                message=md_escape(subtitle),
+            )
+            return [
+                Result(
+                    title=title,
+                    sub_title=subtitle,
+                    icon=icon(),
+                    score=1000,
+                    preview=markdown_preview(preview, hidden=True),
+                    actions=[open_argus],
+                )
+            ]
+        at = [str(value) for value in answer.get("at") or []]
+        group = await tr.text("group.process_history_pid", pid=pid)
+        copy_pid = await tr.text("action.copy_pid")
+        search_same_name = await tr.text("action.search_same_name")
+        view_history_processes = await tr.text("action.view_history_processes")
+        results: list[Result] = []
+        score = 1000.0
+        for row in rows:
+            name = str(row.get("name") or await tr.text("generic.unknown_program"))
+            row_pid = row.get("pid") if row.get("pid") is not None else pid
+            results.append(
+                Result(
+                    title=name,
+                    sub_title=await tr.text(
+                        "history.process.subtitle",
+                        pid=row_pid,
+                        range=fmt_time_range(row.get("firstSeen"), row.get("lastSeen")),
+                    ),
+                    icon=icon(),
+                    score=score,
+                    group=group,
+                    group_score=100,
+                    tails=await self._history_process_tails(tr, row, metrics[0]),
+                    preview=markdown_preview(
+                        await self._process_history_preview(tr, row, metrics, at, answer),
+                        hidden=False,
+                    ),
+                    actions=[
+                        open_argus,
+                        self._copy_action("copy_pid", copy_pid, str(row_pid)),
+                        self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, name)),
+                        self._change_query_action(
+                            "view_history_processes",
+                            view_history_processes,
+                            trigger_query(keyword, f"history {range_token}"),
+                        ),
+                    ],
+                )
+            )
+            score -= 1
+        return results
+
     async def _pid_results(self, ctx: Context, tr: Translator, argument: str, keyword: str) -> list[Result]:
         executable = await self._executable(ctx)
         text = argument.strip()
+        tokens = text.split()
+        if len(tokens) >= 2 and tokens[0].isdigit() and tokens[1].lower() in ("history", "hist", "历史"):
+            pid = int(tokens[0])
+            parsed_range, metrics, valid = parse_process_history_argument(" ".join(tokens[2:]))
+            if not valid or parsed_range is None:
+                open_argus = await self._open_argus_action(tr, executable)
+                return [
+                    Result(
+                        title=await tr.text("pid.history.invalid_title"),
+                        sub_title=await tr.text("pid.history.invalid_subtitle"),
+                        icon=icon(),
+                        score=1000,
+                        actions=[
+                            open_argus,
+                            self._change_query_action(
+                                "try_it",
+                                await tr.text("action.try_it"),
+                                trigger_query(keyword, f"pid {pid} history"),
+                            ),
+                        ],
+                    )
+                ]
+            return await self._process_history_results(ctx, tr, executable, pid, parsed_range, metrics, keyword)
         if not text.isdigit():
             sort_cpu = await tr.text("action.sort_processes", resource=await tr.text("resource.cpu"))
             return [
@@ -3331,12 +3628,27 @@ class ArgusPlugin(Plugin):
         score -= 1
         search_same_name = await tr.text("action.search_same_name")
         copy_program_name = await tr.text("action.copy_program_name")
+        view_process_history = await tr.text("action.view_process_history")
         group_top_programs = await tr.text("group.history_top_sorted", resource=sort_resource_label)
         unknown_program = await tr.text("generic.unknown_program")
 
         for row in top.get("processes") or []:
             name = str(row.get("name") or unknown_program)
             history_tails = await self._history_process_tails(tr, row, sort_by)
+            actions: list[ResultAction] = [
+                self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, name)),
+                self._copy_action("copy_program_name", copy_program_name, name),
+            ]
+            row_pid = row.get("pid")
+            if row_pid is not None:
+                actions.append(
+                    self._change_query_action(
+                        "view_process_history",
+                        view_process_history,
+                        trigger_query(keyword, f"pid {row_pid} history {range_token}"),
+                    )
+                )
+            actions.append(open_argus)
             results.append(
                 Result(
                     title=name,
@@ -3351,11 +3663,7 @@ class ArgusPlugin(Plugin):
                     group_score=90,
                     tails=history_tails,
                     preview=markdown_preview(await self._history_process_preview(tr, row), hidden=True),
-                    actions=[
-                        self._change_query_action("search_same_name", search_same_name, trigger_query(keyword, name)),
-                        self._copy_action("copy_program_name", copy_program_name, name),
-                        open_argus,
-                    ],
+                    actions=actions,
                 )
             )
             score -= 1

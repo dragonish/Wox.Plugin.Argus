@@ -9,7 +9,7 @@ Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus tas
 - Windows
 - Wox 2.5.3 or later (required for homepage widgets)
 - Argus task manager installed and running (keeping it in the system tray is enough)
-- Argus v0.10.0 or later is recommended: NPU usage, NPU sorting and trends require v0.10.0 or later; window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without those features
+- Argus v0.10.0 or later is recommended: NPU usage, NPU sorting and trends, and per-process history require v0.10.0 or later; window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without those features
 - **Allow AI client access** enabled in the Argus settings
 - If `argus.exe` is not detected automatically, set its path in the plugin settings
 
@@ -29,6 +29,7 @@ Type `argus` in Wox, followed by an optional command or process name. Run `argus
 | `argus <name>` | Search processes by name, for example `argus chrome`. |
 | `argus <resource> [name]` | Sort processes by `cpu`, `mem`, `gpu`, `npu`, `disk`, or `net`, optionally filtering by name. `memory` and `network` are accepted as aliases. |
 | `argus pid <pid>` | Show details for a process, for example `argus pid 1234`. |
+| `argus pid <pid> history [range] [metrics]` | Show how one process's usage changed over time. Ranges are the same as for `history` and default to `24h`; metrics are `cpu`, `mem`, `disk`, `net`, `gpu`, and `npu`, defaulting to `cpu` and `memory`, for example `argus pid 1234 history 7d cpu mem gpu`. Ended processes can be queried too. Argus keeps only the busiest processes by default; raise “Processes per frame” in its settings to cover more. |
 | `argus history [range] [sort]` | View usage history. Ranges are `today`, `yesterday`, `7d`, `30d`, `1h`, `24h`, a date such as `2026-12-13`, or a point in time such as `2026-12-13 14:30` or `14:30`. Sort keys are `cpu`, `peak`, `mem`, `disk`, `net`, `gpu`, and `npu`. Defaults to `yesterday`, sorted by `cpu`. |
 | `argus trend [range] [metric]` | Show metric trends over time. Ranges are the same as for `history`; metrics are `cpu`, `temp`, `power`, `mem`, `gpu`, `npu`, `disk`, `net`, and `battery`. Defaults to `24h` and `cpu`, for example `argus trend 7d cpu`. |
 | `argus services [state] [name]` | Search Windows services. State can be `running`, `stopped`, or `all`; a name filter is optional. |
@@ -36,7 +37,7 @@ Type `argus` in Wox, followed by an optional command or process name. Run `argus
 | `argus startup [name]` | Search startup items, optionally filtering by name. |
 | `argus help` | Show usage and examples. |
 
-Depending on the selected result, available actions include opening Argus, viewing process details, sorting by another resource, viewing usage history, copying a PID, program path or window titles, and ending a process. Ending a process requires confirmation by default.
+Depending on the selected result, available actions include opening Argus, viewing process details or process history, sorting by another resource, viewing usage history, copying a PID, program path or window titles, and ending a process. Ending a process requires confirmation by default.
 
 ## Settings
 

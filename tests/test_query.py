@@ -37,6 +37,7 @@ from src.main import (
     md_escape_inline,
     parse_group_argument,
     parse_history_argument,
+    parse_process_history_argument,
     parse_query,
     parse_service_argument,
     parse_trend_argument,
@@ -243,6 +244,43 @@ PROCESS_DETAIL = {
     "efficiencyMode": False,
 }
 
+PROCESS_HISTORY = {
+    "recordedSeconds": 68000,
+    "bucketSeconds": 3600,
+    "at": [
+        "2026-12-13T08:00:00+08:00",
+        "2026-12-13T09:00:00+08:00",
+        "2026-12-13T10:00:00+08:00",
+    ],
+    "found": 1,
+    "processes": [
+        {
+            "name": "chrome.exe",
+            "pid": 4242,
+            "startedAt": "2026-12-13T08:00:00+08:00",
+            "cpuAveragePercent": 9.5,
+            "cpuPeakPercent": 88.0,
+            "memoryPeakMiB": 4096,
+            "diskReadMiB": 1024,
+            "diskWriteMiB": 512,
+            "networkMiB": 2048,
+            "gpuAveragePercent": 3.0,
+            "npuAveragePercent": 8.0,
+            "gpuMemoryPeakMiB": 768,
+            "firstSeen": "2026-12-13T08:00:00+08:00",
+            "lastSeen": "2026-12-13T23:00:00+08:00",
+            "series": {
+                "cpuPercent": [12.0, 48.0, 24.0],
+                "memoryMiB": [2048.0, 4096.0, 3072.0],
+                "diskKiBps": [64.0, 128.0, 32.0],
+                "networkKiBps": [512.0, 2048.0, 1024.0],
+                "gpuPercent": [2.0, 6.0, 3.0],
+                "npuPercent": [4.0, 16.0, 8.0],
+            },
+        }
+    ],
+}
+
 
 class FakeApi:
     def __init__(self, locale: str = "en_US") -> None:
@@ -331,6 +369,8 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
             if arguments.get("pid") == 4242:
                 return PROCESS_DETAIL
             raise ArgusError("query_rejected", raw_message="No process was running at the latest sample.")
+        if tool == "get_process_history":
+            return PROCESS_HISTORY
         if tool == "get_history_processes":
             return {
                 "recordedSeconds": 72000,
@@ -527,6 +567,36 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(kind, "range")
         self.assertEqual(sort_by, "npu")
         self.assertEqual(parsed[3], "7d")  # type: ignore[index]
+
+    def test_process_history_parsing(self) -> None:
+        now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+        parsed, metrics, valid = parse_process_history_argument("", now)
+        self.assertTrue(valid)
+        assert parsed is not None
+        self.assertEqual(parsed[3], "24h")
+        self.assertEqual(metrics, ["cpu", "memory"])
+
+        parsed, metrics, valid = parse_process_history_argument("7d gpu npu mem", now)
+        self.assertTrue(valid)
+        assert parsed is not None
+        self.assertEqual(parsed[3], "7d")
+        self.assertEqual(metrics, ["gpu", "npu", "memory"])
+
+        parsed, metrics, valid = parse_process_history_argument("cpu 7d cpu net", now)
+        self.assertTrue(valid)
+        assert parsed is not None
+        self.assertEqual(parsed[3], "7d")
+        self.assertEqual(metrics, ["cpu", "network"])
+
+        parsed, metrics, valid = parse_process_history_argument("2026-12-13", now)
+        self.assertTrue(valid)
+        assert parsed is not None
+        self.assertEqual(parsed[2], "2026-12-13")
+        self.assertEqual(metrics, ["cpu", "memory"])
+
+        self.assertFalse(parse_process_history_argument("7d bogus", now)[2])
+        self.assertFalse(parse_process_history_argument("7d 30d", now)[2])
+        self.assertFalse(parse_process_history_argument("7d 7d", now)[2])
 
     def test_history_range(self) -> None:
         now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -1540,6 +1610,205 @@ class TestQueries(unittest.TestCase):
         self.assertNotIn("copy_path", action_ids)
         self.assertNotIn("open_folder", action_ids)
         self.assertIn(api.tr("startup.program_missing"), result.sub_title)
+
+    def test_process_history_command(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "4242 history", command="pid")
+        self.assertEqual(calls[0][0], "get_process_history")
+        arguments = calls[0][1]
+        self.assertEqual(arguments["pid"], 4242)
+        self.assertEqual(arguments["metrics"], ["cpu", "memory"])
+        self.assertEqual(arguments["points"], 24)
+        self.assertIn("from", arguments)
+        self.assertIn("to", arguments)
+        result = response.results[0]
+        self.assertEqual(result.title, "chrome.exe")
+        self.assertEqual(
+            result.sub_title,
+            api.tr("history.process.subtitle", pid=4242, range="12-13 08:00–23:00"),
+        )
+        self.assertEqual(result.group, api.tr("group.process_history_pid", pid=4242))
+        self.assertFalse(result.preview.default_hidden)
+        preview = result.preview.preview_data
+        self.assertIn(api.tr("history.process.preview.title", name="chrome.exe", pid=4242), preview)
+        self.assertIn(api.tr("history.process.preview.cpu", average="9.5%", peak="88.0%"), preview)
+        self.assertIn(api.tr("history.process.preview.memory", value="4.0 GiB"), preview)
+        self.assertIn(
+            api.tr("history.process.preview.started", started="2026-12-13T08:00:00+08:00"),
+            preview,
+        )
+        self.assertIn(
+            api.tr("process.history.preview.bucket", value=api.tr("duration.hours", value="1.0")),
+            preview,
+        )
+        self.assertIn("**CPU** (%)", preview)
+        self.assertIn(f"**{api.tr('resource.memory')}**", preview)
+        self.assertIn("48.0%", preview)
+        self.assertIn("2.0 GiB", preview)
+        self.assertIn("█", preview)
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [
+                api.tr("history.process.tail_cpu", average="9.5%", peak="88.0%"),
+                api.tr("history.process.tail_gpu_avg", value="3.0%"),
+            ],
+        )
+        actions = {action.id: action for action in result.actions}
+        self.assertIn("open_argus", actions)
+        self.assertIn("copy_pid", actions)
+        search_action = actions["search_same_name"]
+        assert search_action.action is not None
+        asyncio.run(search_action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus chrome.exe")
+        history_action = actions["view_history_processes"]
+        assert history_action.action is not None
+        asyncio.run(history_action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus history 24h")
+
+    def test_process_history_custom_range_metrics_and_invalid(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "4242 history 7d gpu npu memory", command="pid")
+        arguments = calls[0][1]
+        self.assertEqual(arguments["metrics"], ["gpu", "npu", "memory"])
+        start = datetime.fromisoformat(arguments["from"])
+        end = datetime.fromisoformat(arguments["to"])
+        self.assertEqual(end - start, timedelta(days=7))
+        result = response.results[0]
+        preview = result.preview.preview_data
+        self.assertIn("**GPU** (%)", preview)
+        self.assertIn("**NPU** (%)", preview)
+        self.assertIn(f"**{api.tr('resource.memory')}**", preview)
+        self.assertIn("16.0%", preview)
+        self.assertIn(api.tr("history.process.preview.gpu", value="3.0%"), preview)
+        self.assertIn(api.tr("history.process.preview.npu", value="8.0%"), preview)
+        self.assertEqual(result.tails[0].text, api.tr("history.process.tail_gpu_avg", value="3.0%"))
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "4242 history 7d bogus", command="pid")
+        self.assertEqual(calls, [])
+        result = response.results[0]
+        self.assertEqual(result.title, api.tr("pid.history.invalid_title"))
+        self.assertEqual(result.sub_title, api.tr("pid.history.invalid_subtitle"))
+        try_it = next(action for action in result.actions if action.id == "try_it")
+        assert try_it.action is not None
+        asyncio.run(try_it.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus pid 4242 history")
+
+    def test_process_history_multiple_instances(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        row = PROCESS_HISTORY["processes"][0]
+        second_row = {
+            **row,
+            "startedAt": "2026-12-14T09:00:00+08:00",
+            "firstSeen": "2026-12-14T09:00:00+08:00",
+            "lastSeen": "2026-12-14T12:00:00+08:00",
+            "cpuAveragePercent": 2.0,
+            "cpuPeakPercent": 20.0,
+        }
+
+        async def two_instances(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_process_history":
+                return {**PROCESS_HISTORY, "found": 2, "processes": [second_row, row]}
+            return await base_call(tool, arguments)
+
+        plugin.call_override = two_instances
+        response = run_query(plugin, "4242 history", command="pid")
+        self.assertEqual(len(response.results), 2)
+        self.assertEqual(response.results[0].group, response.results[1].group)
+        self.assertNotEqual(response.results[0].sub_title, response.results[1].sub_title)
+        self.assertFalse(response.results[0].preview.default_hidden)
+        self.assertFalse(response.results[1].preview.default_hidden)
+        self.assertIn(
+            api.tr("history.process.subtitle", pid=4242, range="12-14 09:00–12:00"),
+            response.results[0].sub_title,
+        )
+
+    def test_process_history_null_series_and_errors(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        row = PROCESS_HISTORY["processes"][0]
+        null_row = {
+            **row,
+            "series": {
+                "cpuPercent": [None, 50.0, None],
+                "memoryMiB": [None, None, None],
+            },
+        }
+
+        async def null_history(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_process_history":
+                return {**PROCESS_HISTORY, "processes": [null_row]}
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_history
+        response = run_query(plugin, "4242 history", command="pid")
+        preview = response.results[0].preview.preview_data
+        self.assertIn("██████████ 50.0%", preview)
+        self.assertIn("░░░░░░░░░░ —", preview)
+        self.assertIn(f"**{api.tr('resource.memory')}**", preview)
+
+        cases = [
+            ("query_rejected", "Nothing was recorded in this range.", "pid.history.no_history_title"),
+            (
+                "query_rejected",
+                "Process 4242 is not in the history of this range: it was not running, or used too little to be recorded.",
+                "pid.history.not_recorded_title",
+            ),
+            ("rpc_error", "Unknown tool: get_process_history", "pid.history.unsupported_title"),
+            ("query_rejected", "Argus is not running.", "error.title.argus_not_running"),
+        ]
+        for code, raw_message, expected_title_key in cases:
+            with self.subTest(raw_message=raw_message):
+                plugin, api, _calls = make_plugin()
+
+                async def failing(tool: str, arguments: dict[str, Any], code: str = code, raw_message: str = raw_message) -> dict[str, Any]:
+                    raise ArgusError(code, raw_message=raw_message)
+
+                plugin.call_override = failing
+                response = run_query(plugin, "4242 history", command="pid")
+                self.assertEqual(response.results[0].title, api.tr(expected_title_key))
+
+        plugin, api, _calls = make_plugin()
+
+        async def no_processes(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_process_history":
+                return {**PROCESS_HISTORY, "processes": []}
+            raise AssertionError(f"unexpected tool {tool}")
+
+        plugin.call_override = no_processes
+        response = run_query(plugin, "4242 history", command="pid")
+        self.assertEqual(response.results[0].title, api.tr("pid.history.no_history_title"))
+        self.assertEqual(response.results[0].sub_title, api.tr("pid.history.no_history_subtitle"))
+
+    def test_view_process_history_actions(self) -> None:
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "chrome")
+        result = response.results[0]
+        action = next(action for action in result.actions if action.id == "view_process_history")
+        self.assertEqual(action.name, api.tr("action.view_process_history"))
+        assert action.action is not None
+        asyncio.run(action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus pid 4242 history")
+
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "4242", command="pid")
+        result = response.results[0]
+        action = next(action for action in result.actions if action.id == "view_process_history")
+        assert action.action is not None
+        asyncio.run(action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus pid 4242 history")
+
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "7d", command="history")
+        program = next(result for result in response.results if result.title == "chrome.exe")
+        action = next(action for action in program.actions if action.id == "view_process_history")
+        self.assertEqual(action.name, api.tr("action.view_process_history"))
+        assert action.action is not None
+        asyncio.run(action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus pid 4242 history 7d")
 
     def test_overview_extended_fields(self) -> None:
         plugin, api, _ = make_plugin()
@@ -2589,6 +2858,7 @@ class TestI18n(unittest.TestCase):
                     ("", ""),
                     ("chrome", ""),
                     ("4242", "pid"),
+                    ("4242 history", "pid"),
                     ("yesterday", "history"),
                     ("7d mem", "history"),
                     ("2026-12-13 14:30", "history"),
