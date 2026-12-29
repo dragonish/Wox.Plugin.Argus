@@ -2001,6 +2001,99 @@ class TestQueries(unittest.TestCase):
         self.assertEqual(response.results[0].sub_title, api.tr("error.subtitle.argus_not_running"))
         self.assertEqual(response.results[0].actions[-1].name, api.tr("action.view_help"))
 
+    def test_friendly_error_messages(self) -> None:
+        cases = [
+            (
+                "query_rejected",
+                "Argus has not taken its first sample yet. Try again shortly.",
+                "error.title.argus_starting",
+                "error.subtitle.argus_starting",
+            ),
+            (
+                "query_rejected",
+                "Argus did not answer: it answers only programs of the same Windows user that are not sandboxed. "
+                "Start the AI client as that user, outside any sandbox.",
+                "error.title.same_user_sandbox",
+                "error.subtitle.same_user_sandbox",
+            ),
+            (
+                "query_rejected",
+                "Argus answered in a form this program cannot read: the two are different versions. Restart Argus.",
+                "error.title.version_mismatch",
+                "error.subtitle.version_mismatch",
+            ),
+            (
+                "query_rejected",
+                "This Argus speaks protocol 3; the program the AI client started is another version. "
+                "Restart Argus, or point the client at the Argus that is running.",
+                "error.title.version_mismatch",
+                "error.subtitle.version_mismatch",
+            ),
+            (
+                "rpc_error",
+                "Unknown tool: get_overview",
+                "error.title.unsupported_tool",
+                "error.subtitle.unsupported_tool",
+            ),
+            (
+                "query_rejected",
+                "AI access is turned off in Argus. Turn it on in Argus under Settings > AI access, then try again.",
+                "error.title.ai_access_off",
+                "error.subtitle.ai_access_off",
+            ),
+            (
+                "query_rejected",
+                "Argus is busy answering another request. Try again.",
+                "error.title.argus_busy",
+                "error.subtitle.argus_busy",
+            ),
+        ]
+        for code, raw_message, title_key, subtitle_key in cases:
+            with self.subTest(raw_message=raw_message):
+                plugin, api, _calls = make_plugin()
+
+                async def failing(
+                    tool: str,
+                    arguments: dict[str, Any],
+                    code: str = code,
+                    raw_message: str = raw_message,
+                ) -> dict[str, Any]:
+                    raise ArgusError(code, raw_message=raw_message)
+
+                plugin.call_override = failing
+                response = run_query(plugin, "")
+                self.assertEqual(response.results[0].title, api.tr(title_key))
+                self.assertEqual(response.results[0].sub_title, api.tr(subtitle_key))
+
+        plugin, api, _calls = make_plugin()
+
+        async def updating(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError(
+                "argus_updating",
+                raw_message="argus --mcp: Argus is being updated; connect again once the update is done",
+            )
+
+        plugin.call_override = updating
+        response = run_query(plugin, "")
+        result = response.results[0]
+        self.assertEqual(result.title, api.tr("error.title.argus_updating"))
+        self.assertEqual(result.sub_title, api.tr("error.subtitle.argus_updating"))
+        self.assertIn(api.tr("error.argus_updating"), result.preview.preview_data)
+
+        plugin, api, _calls = make_plugin()
+
+        async def bridge_failed(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            raise ArgusError("bridge_exited", raw_message="argus --mcp: the pipe could not be named (error 5)")
+
+        plugin.call_override = bridge_failed
+        response = run_query(plugin, "")
+        result = response.results[0]
+        self.assertEqual(result.title, api.tr("error.title.query_failed"))
+        self.assertIn(
+            api.tr("error.bridge_exited_detail", detail="argus --mcp: the pipe could not be named (error 5)"),
+            result.preview.preview_data,
+        )
+
     def test_missing_executable_error_uses_structured_code(self) -> None:
         plugin, api, _ = make_plugin()
         plugin.executable_override = None
@@ -2154,7 +2247,51 @@ for line in sys.stdin:
 """
 
 
+UPDATING_BRIDGE = """import sys
+sys.stderr.write("argus --mcp: Argus is being updated; connect again once the update is done\\n")
+sys.stderr.flush()
+sys.exit(1)
+"""
+
+PIPE_FAILED_BRIDGE = """import sys
+sys.stderr.write("argus --mcp: the pipe could not be named (error 5)\\n")
+sys.stderr.flush()
+sys.exit(1)
+"""
+
+SILENT_BRIDGE = """import sys
+sys.exit(1)
+"""
+
+
 class TestMcpClient(unittest.TestCase):
+    def test_bridge_stderr_reports_update_and_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ("updating", UPDATING_BRIDGE, "argus_updating", "being updated"),
+                ("pipe", PIPE_FAILED_BRIDGE, "bridge_exited", "could not be named"),
+                ("silent", SILENT_BRIDGE, "bridge_exited", ""),
+            ]
+            for case_name, script_text, expected_code, expected_fragment in cases:
+                with self.subTest(case=case_name):
+                    bridge = Path(tmp) / f"{case_name}.py"
+                    bridge.write_text(script_text, encoding="utf-8")
+
+                    async def scenario() -> None:
+                        client = ArgusMcpClient([sys.executable, str(bridge)])
+                        try:
+                            with self.assertRaises(ArgusError) as raised:
+                                await client.call("get_overview", {})
+                            self.assertEqual(raised.exception.code, expected_code)
+                            if expected_fragment:
+                                self.assertIn(expected_fragment, raised.exception.raw_message)
+                            else:
+                                self.assertEqual(raised.exception.raw_message, "")
+                        finally:
+                            await client.close()
+
+                    asyncio.run(scenario())
+
     def test_stdio_round_trip_and_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bridge = Path(tmp) / "fake-argus.py"
@@ -2900,6 +3037,41 @@ class TestWidgets(unittest.TestCase):
         self.assertEqual(api.changed_queries, ["argus cpu"])
         self.assertFalse(self._action(plugin, "nope")["Success"])
         self.assertFalse(self._action(plugin, "open_query:")["Success"])
+
+    def test_error_snapshot_known_conditions(self) -> None:
+        cases = [
+            (
+                ArgusError(
+                    "argus_updating",
+                    raw_message="argus --mcp: Argus is being updated; connect again once the update is done",
+                ),
+                "error.subtitle.argus_updating",
+            ),
+            (
+                ArgusError("query_rejected", raw_message="Argus has not taken its first sample yet. Try again shortly."),
+                "error.subtitle.argus_starting",
+            ),
+            (
+                ArgusError(
+                    "query_rejected",
+                    raw_message="Argus answered in a form this program cannot read: the two are different versions. Restart Argus.",
+                ),
+                "error.subtitle.version_mismatch",
+            ),
+        ]
+        for err, expected_key in cases:
+            with self.subTest(code=err.code, raw_message=err.raw_message):
+                plugin, api, _calls = make_plugin()
+
+                async def failing(tool: str, arguments: dict[str, Any], err: ArgusError = err) -> dict[str, Any]:
+                    raise ArgusError(err.code, raw_message=err.raw_message)
+
+                plugin.call_override = failing
+                result = self._snapshots(
+                    plugin,
+                    [{"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}}],
+                )
+                self.assertEqual(result["Snapshots"][0]["Error"], api.tr(expected_key))
 
     def test_widget_actions_use_effective_trigger_keyword(self) -> None:
         plugin, api, _calls = make_plugin()

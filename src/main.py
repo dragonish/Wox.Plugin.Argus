@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -303,6 +304,7 @@ ERROR_MESSAGE_KEYS = {
     "bridge_not_started": "error.bridge_not_started",
     "timeout": "error.timeout",
     "bridge_exited": "error.bridge_exited",
+    "argus_updating": "error.argus_updating",
     "configured_path_missing": "error.configured_path_missing",
     "executable_missing": "error.executable_missing_message",
 }
@@ -430,6 +432,8 @@ class ArgusMcpClient:
         self._process: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._next_id = 0
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=20)
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         async with self._lock:
@@ -438,7 +442,12 @@ class ArgusMcpClient:
             except ArgusError:
                 raise
             except Exception as exc:  # transport failure: drop the bridge
+                stderr_text = await self._stderr_tail()
                 await self.close()
+                if "being updated" in stderr_text.lower():
+                    raise ArgusError("argus_updating", raw_message=stderr_text) from exc
+                if stderr_text:
+                    raise ArgusError("bridge_exited", raw_message=stderr_text) from exc
                 raise ArgusError("connection_lost", error=str(exc)) from exc
 
     async def _call_locked(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -465,21 +474,24 @@ class ArgusMcpClient:
     async def _ensure_started(self) -> None:
         if self._process is not None and self._process.returncode is None:
             return
+        self._stderr_lines.clear()
         creationflags = 0
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            process = await asyncio.create_subprocess_exec(
                 *self.command,
                 "--mcp",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
                 limit=4 * 1024 * 1024,
                 creationflags=creationflags,
             )
         except OSError as exc:
             raise ArgusError("launch_failed", error=str(exc)) from exc
+        self._process = process
+        self._stderr_task = asyncio.create_task(self._drain_stderr(process))
         await self._request(
             "initialize",
             {
@@ -489,6 +501,38 @@ class ArgusMcpClient:
             },
         )
         await self._notify("notifications/initialized")
+
+    async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
+        stream = process.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self._stderr_lines.append(text[:500])
+        except (OSError, ValueError, asyncio.IncompleteReadError):
+            return
+
+    async def _stderr_tail(self, timeout: float = 0.5) -> str:
+        task = self._stderr_task
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError, OSError, ValueError):
+                pass
+        lines = [line for line in self._stderr_lines if line.strip()]
+        return lines[-1] if lines else ""
+
+    async def _bridge_exit_error(self) -> ArgusError:
+        stderr_text = await self._stderr_tail()
+        await self.close()
+        if "being updated" in stderr_text.lower():
+            return ArgusError("argus_updating", raw_message=stderr_text)
+        return ArgusError("bridge_exited", raw_message=stderr_text)
 
     async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         process = self._process
@@ -511,8 +555,7 @@ class ArgusMcpClient:
                 await self.close()
                 raise ArgusError("timeout") from None
             if not line:
-                await self.close()
-                raise ArgusError("bridge_exited")
+                raise await self._bridge_exit_error()
             try:
                 reply = json.loads(line.decode("utf-8", errors="replace"))
             except ValueError:
@@ -534,19 +577,26 @@ class ArgusMcpClient:
 
     async def close(self) -> None:
         process, self._process = self._process, None
-        if process is None or process.returncode is not None:
-            return
-        try:
-            if process.stdin is not None:
-                process.stdin.close()
-            process.terminate()
+        task, self._stderr_task = self._stderr_task, None
+        if process is not None and process.returncode is None:
             try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-        except (OSError, ProcessLookupError):
-            pass
+                if process.stdin is not None:
+                    process.stdin.close()
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+            except (OSError, ProcessLookupError):
+                pass
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, OSError, ValueError):
+                pass
+        self._stderr_lines.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1459,11 +1509,12 @@ class ArgusPlugin(Plugin):
         if open_action is not None:
             actions.append(open_action)
         title_key = WIDGET_TITLE_KEYS.get(widget_id, "widget.unknown")
+        summary = await self._error_summary(tr, err)
         return {
             "InstanceId": instance_id,
             "Title": await tr.text(title_key),
             "TitleIcon": "relative:images/app.svg",
-            "Error": await self._error_message(tr, err),
+            "Error": summary[1] if summary is not None else await self._error_message(tr, err),
             "Actions": actions,
             "CardActionIds": [action["Id"] for action in actions],
             "UpdatedAtMs": int(time.time() * 1000),
@@ -2421,6 +2472,28 @@ class ArgusPlugin(Plugin):
             layout=QueryLayout(result_preview_width_ratio=ratio),
         )
 
+    async def _error_summary(self, tr: Translator, err: ArgusError) -> tuple[str, str] | None:
+        lowered = (err.raw_message or "").lower()
+        if err.code == "argus_updating" or "being updated" in lowered:
+            title_key, subtitle_key = "error.title.argus_updating", "error.subtitle.argus_updating"
+        elif "not running" in lowered:
+            title_key, subtitle_key = "error.title.argus_not_running", "error.subtitle.argus_not_running"
+        elif "ai access is turned off" in lowered:
+            title_key, subtitle_key = "error.title.ai_access_off", "error.subtitle.ai_access_off"
+        elif "busy" in lowered:
+            title_key, subtitle_key = "error.title.argus_busy", "error.subtitle.argus_busy"
+        elif "first sample" in lowered:
+            title_key, subtitle_key = "error.title.argus_starting", "error.subtitle.argus_starting"
+        elif "same windows user" in lowered or "not sandboxed" in lowered or "did not answer" in lowered:
+            title_key, subtitle_key = "error.title.same_user_sandbox", "error.subtitle.same_user_sandbox"
+        elif "another version" in lowered or "different versions" in lowered or "cannot read" in lowered or "speaks protocol" in lowered:
+            title_key, subtitle_key = "error.title.version_mismatch", "error.subtitle.version_mismatch"
+        elif "unknown tool" in lowered:
+            title_key, subtitle_key = "error.title.unsupported_tool", "error.subtitle.unsupported_tool"
+        else:
+            return None
+        return await tr.text(title_key), await tr.text(subtitle_key)
+
     async def _error_message(self, tr: Translator, err: ArgusError) -> str:
         if err.code == "query_rejected":
             return err.raw_message or await tr.text("error.query_rejected")
@@ -2429,6 +2502,10 @@ class ArgusPlugin(Plugin):
             return await tr.text("error.rpc_error", message=message)
         if err.code == "internal_error":
             return await tr.text("error.internal", error=str(err.params.get("error", "")))
+        if err.code == "argus_updating":
+            return await tr.text("error.argus_updating")
+        if err.code == "bridge_exited" and err.raw_message:
+            return await tr.text("error.bridge_exited_detail", detail=err.raw_message)
         key = ERROR_MESSAGE_KEYS.get(err.code)
         if key:
             if err.code == "configured_path_missing":
@@ -2437,16 +2514,9 @@ class ArgusPlugin(Plugin):
         return err.raw_message or str(err)
 
     async def _error_results(self, ctx: Context, tr: Translator, err: ArgusError, keyword: str) -> list[Result]:
-        lowered = (err.raw_message or "").lower()
-        if "not running" in lowered:
-            title = await tr.text("error.title.argus_not_running")
-            subtitle = await tr.text("error.subtitle.argus_not_running")
-        elif "ai access is turned off" in lowered:
-            title = await tr.text("error.title.ai_access_off")
-            subtitle = await tr.text("error.subtitle.ai_access_off")
-        elif "busy" in lowered:
-            title = await tr.text("error.title.argus_busy")
-            subtitle = await tr.text("error.subtitle.argus_busy")
+        summary = await self._error_summary(tr, err)
+        if summary is not None:
+            title, subtitle = summary
         elif err.code in ("executable_missing", "configured_path_missing"):
             title = await tr.text("error.title.executable_missing")
             subtitle = await tr.text("error.subtitle.executable_missing")
