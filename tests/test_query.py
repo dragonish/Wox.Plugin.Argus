@@ -11,7 +11,16 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from wox_plugin import ActionContext, Context, GetTriggerKeywordsResult, Query, QueryEnv, QueryType, Selection
+from wox_plugin import (
+    ActionContext,
+    Context,
+    GetTriggerKeywordsResult,
+    Query,
+    QueryEnv,
+    QueryType,
+    ResultTailTextCategory,
+    Selection,
+)
 
 from src.main import (
     ArgusError,
@@ -223,6 +232,8 @@ PROCESS_DETAIL = {
     "company": "Google LLC",
     "version": "143.0.0.0",
     "path": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "signature": "embedded",
+    "signer": "Google LLC",
     "startedAt": "2026-12-14T09:00:00+08:00",
     "parent": {"pid": 1000, "name": "explorer.exe"},
     "children": {"count": 12, "names": ["chrome.exe"]},
@@ -487,6 +498,16 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                         "needsAdmin": False,
                         "programExists": False,
                         "program": r"C:\Old\tool.exe",
+                    },
+                    {
+                        "name": "ScheduledBackup",
+                        "publisher": "Contoso",
+                        "enabled": True,
+                        "location": "Task Scheduler",
+                        "needsAdmin": True,
+                        "programExists": True,
+                        "program": r"C:\Contoso\backup.exe",
+                        "triggers": ["logon", "daily"],
                     },
                 ]
             }
@@ -1610,6 +1631,144 @@ class TestQueries(unittest.TestCase):
         self.assertNotIn("copy_path", action_ids)
         self.assertNotIn("open_folder", action_ids)
         self.assertIn(api.tr("startup.program_missing"), result.sub_title)
+
+    def test_process_signature_states(self) -> None:
+        def run_with_signature(state: Any, signer: Any, *, search: bool = False) -> tuple[Any, Any]:
+            plugin, api, _calls = make_plugin()
+            base_call = plugin.call_override
+            assert base_call is not None
+
+            async def signature_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                if tool == "get_process" and arguments.get("pid") == 4242:
+                    return {**PROCESS_DETAIL, "signature": state, "signer": signer}
+                return await base_call(tool, arguments)
+
+            plugin.call_override = signature_call
+            response = run_query(plugin, "chrome" if search else "4242", command="" if search else "pid")
+            return response, api
+
+        response, api = run_with_signature("embedded", "Google LLC")
+        result = response.results[0]
+        self.assertIn(
+            api.tr("process.preview.signature", state=api.tr("process.signature.embedded")),
+            result.preview.preview_data,
+        )
+        self.assertIn(api.tr("process.preview.signer", signer="Google LLC"), result.preview.preview_data)
+        self.assertEqual(result.tails, [])
+
+        for state, signer in [
+            ("catalog", None),
+            ("package", None),
+            ("unsigned", None),
+            ("unconfirmed", None),
+            ("unknown", None),
+        ]:
+            with self.subTest(state=state):
+                response, api = run_with_signature(state, signer)
+                result = response.results[0]
+                self.assertIn(
+                    api.tr("process.preview.signature", state=api.tr(f"process.signature.{state}")),
+                    result.preview.preview_data,
+                )
+                self.assertNotIn(api.tr("process.preview.signer", signer="X"), result.preview.preview_data)
+                self.assertEqual(result.tails, [])
+
+        for state in ("modified", "untrusted", "expired", "invalid"):
+            with self.subTest(state=state):
+                response, api = run_with_signature(state, None)
+                result = response.results[0]
+                state_label = api.tr(f"process.signature.{state}")
+                self.assertIn(api.tr("process.preview.signature", state=state_label), result.preview.preview_data)
+                self.assertEqual(len(result.tails), 1)
+                self.assertEqual(result.tails[0].text, state_label)
+                self.assertEqual(result.tails[0].text_category, ResultTailTextCategory.WARNING)
+
+        response, api = run_with_signature("modified", None, search=True)
+        result = response.results[0]
+        self.assertEqual(len(result.tails), 2)
+        self.assertEqual(result.tails[0].text, api.tr("process.signature.modified"))
+        self.assertEqual(result.tails[0].text_category, ResultTailTextCategory.WARNING)
+        self.assertEqual(result.tails[1].text, api.tr("process.tail_cpu", value="18.2%"))
+
+        missing_signature = {key: value for key, value in PROCESS_DETAIL.items() if key not in ("signature", "signer")}
+        for detail_override in (missing_signature, {**PROCESS_DETAIL, "signature": None, "signer": None}):
+            plugin, api, _calls = make_plugin()
+            base_call = plugin.call_override
+            assert base_call is not None
+
+            async def no_signature(
+                tool: str,
+                arguments: dict[str, Any],
+                detail_override: dict[str, Any] = detail_override,
+            ) -> dict[str, Any]:
+                if tool == "get_process" and arguments.get("pid") == 4242:
+                    return detail_override
+                return await base_call(tool, arguments)
+
+            plugin.call_override = no_signature
+            response = run_query(plugin, "4242", command="pid")
+            result = response.results[0]
+            self.assertNotIn(api.tr("process.preview.signature", state="X"), result.preview.preview_data)
+            self.assertEqual(result.tails, [])
+
+        response, api = run_with_signature("futureState", None)
+        result = response.results[0]
+        self.assertIn(api.tr("process.preview.signature", state="futureState"), result.preview.preview_data)
+        self.assertEqual(result.tails, [])
+
+    def test_startup_triggers(self) -> None:
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "backup", command="startup")
+        result = response.results[0]
+        self.assertEqual(result.title, "ScheduledBackup")
+        self.assertIn(api.tr("startup.needs_admin"), result.sub_title)
+        separator = api.tr("list.separator")
+        expected_triggers = separator.join([api.tr("startup.trigger.logon"), api.tr("startup.trigger.daily")])
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [api.tr("startup.enabled"), api.tr("startup.trigger_summary", triggers=expected_triggers)],
+        )
+        response = run_query(plugin, "argus", command="startup")
+        self.assertEqual(len(response.results[0].tails), 1)
+
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def weird_startup(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "list_startup_items":
+                return {
+                    "items": [
+                        {
+                            "name": "NoTriggers",
+                            "publisher": "P",
+                            "enabled": True,
+                            "location": "Run",
+                            "needsAdmin": False,
+                            "programExists": True,
+                            "program": None,
+                            "triggers": None,
+                        },
+                        {
+                            "name": "WeirdTask",
+                            "publisher": "P",
+                            "enabled": True,
+                            "location": "Task Scheduler",
+                            "needsAdmin": False,
+                            "programExists": True,
+                            "program": None,
+                            "triggers": ["daily", "DAILY", "custom_trigger", "", None],
+                        },
+                    ]
+                }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = weird_startup
+        response = run_query(plugin, "", command="startup")
+        results = {result.title: result for result in response.results}
+        self.assertEqual(len(results["NoTriggers"].tails), 1)
+        expected = f"{api.tr('startup.trigger.daily')}{api.tr('list.separator')}custom_trigger"
+        self.assertEqual(results["WeirdTask"].tails[1].text, api.tr("startup.trigger_summary", triggers=expected))
 
     def test_process_history_command(self) -> None:
         plugin, api, calls = make_plugin()
@@ -2869,6 +3028,7 @@ class TestI18n(unittest.TestCase):
                     ("", "group"),
                     ("mem chrome", "group"),
                     ("argus", "startup"),
+                    ("backup", "startup"),
                     ("", "help"),
                 ]
                 for search, command in responses:

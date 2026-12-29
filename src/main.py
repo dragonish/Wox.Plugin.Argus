@@ -191,6 +191,29 @@ PROCESS_HISTORY_SERIES = {
     "npu": ("npuPercent", "resource.npu", "percent"),
 }
 
+SIGNATURE_STATE_KEYS = {
+    "embedded": "process.signature.embedded",
+    "catalog": "process.signature.catalog",
+    "package": "process.signature.package",
+    "unsigned": "process.signature.unsigned",
+    "modified": "process.signature.modified",
+    "untrusted": "process.signature.untrusted",
+    "expired": "process.signature.expired",
+    "invalid": "process.signature.invalid",
+    "unconfirmed": "process.signature.unconfirmed",
+    "unknown": "process.signature.unknown",
+}
+SIGNATURE_INVALID_STATES = frozenset({"modified", "untrusted", "expired", "invalid"})
+
+STARTUP_TRIGGER_KEYS = {
+    "boot": "startup.trigger.boot",
+    "logon": "startup.trigger.logon",
+    "time": "startup.trigger.time",
+    "daily": "startup.trigger.daily",
+    "weekly": "startup.trigger.weekly",
+    "monthly": "startup.trigger.monthly",
+}
+
 SERVICE_STATE_ALIASES = {
     "all": "all",
     "running": "running",
@@ -2930,6 +2953,19 @@ class ArgusPlugin(Plugin):
                     tails.append(tail(await tr.text("process.tail_network", value=fmt_kibps(network))))
         return tails
 
+    async def _signature_info(self, tr: Translator, detail: dict[str, Any] | None) -> tuple[str, str, bool] | None:
+        if not detail:
+            return None
+        signature = detail.get("signature")
+        if not isinstance(signature, str) or not signature.strip():
+            return None
+        normalized = signature.strip().lower()
+        state_key = SIGNATURE_STATE_KEYS.get(normalized)
+        state_label = await tr.text(state_key) if state_key else signature.strip()
+        signer = detail.get("signer")
+        signer_text = signer.strip() if isinstance(signer, str) else ""
+        return state_label, signer_text, normalized in SIGNATURE_INVALID_STATES
+
     async def _process_result(
         self,
         tr: Translator,
@@ -2994,13 +3030,17 @@ class ArgusPlugin(Plugin):
                     confirm,
                 )
             )
+        tails = await self._process_tails(tr, row, tail_mode)
+        signature_info = await self._signature_info(tr, detail)
+        if signature_info is not None and signature_info[2]:
+            tails = [tail(signature_info[0], ResultTailTextCategory.WARNING), *tails][:2]
         return Result(
             title=name,
             sub_title=" · ".join(subtitle_parts),
             icon=result_icon,
             group=group,
             group_score=group_score,
-            tails=await self._process_tails(tr, row, tail_mode),
+            tails=tails,
             preview=markdown_preview(await self._process_preview(tr, row, detail), hidden=preview_hidden),
             actions=actions,
         )
@@ -3059,6 +3099,12 @@ class ArgusPlugin(Plugin):
                     version=md_escape(str(detail.get("version") or "—")),
                 )
             )
+        signature_info = await self._signature_info(tr, detail)
+        if signature_info is not None:
+            state_label, signer_text, _invalid = signature_info
+            lines.append(await tr.text("process.preview.signature", state=md_escape_inline(state_label)))
+            if signer_text:
+                lines.append(await tr.text("process.preview.signer", signer=md_escape_inline(signer_text)))
         parent = detail.get("parent") or {}
         if parent:
             lines.append(
@@ -4334,6 +4380,7 @@ class ArgusPlugin(Plugin):
         program_missing = await tr.text("startup.program_missing")
         enabled_label = await tr.text("startup.enabled")
         disabled_label = await tr.text("startup.disabled")
+        trigger_separator = await tr.text("list.separator")
         for index, item in enumerate(items):
             name = str(item.get("name") or unnamed_startup)
             program = expand_path(str(item.get("program") or ""))
@@ -4351,6 +4398,27 @@ class ArgusPlugin(Plugin):
                 actions.append(self._copy_action("copy_path", copy_path, program))
                 if path_is_openable(program):
                     actions.append(await self._open_folder_action(tr, program))
+            raw_triggers = item.get("triggers")
+            trigger_labels: list[str] = []
+            if isinstance(raw_triggers, list):
+                seen_triggers: set[str] = set()
+                for raw_trigger in raw_triggers:
+                    if not isinstance(raw_trigger, str) or not raw_trigger.strip():
+                        continue
+                    normalized = raw_trigger.strip().lower()
+                    if normalized in seen_triggers:
+                        continue
+                    seen_triggers.add(normalized)
+                    label_key = STARTUP_TRIGGER_KEYS.get(normalized)
+                    trigger_labels.append(await tr.text(label_key) if label_key else raw_trigger.strip())
+            tails: list[ResultTail] = [
+                tail(
+                    enabled_label if enabled else disabled_label,
+                    ResultTailTextCategory.SUCCESS if enabled else ResultTailTextCategory.DEFAULT,
+                )
+            ]
+            if trigger_labels:
+                tails.append(tail(await tr.text("startup.trigger_summary", triggers=trigger_separator.join(trigger_labels))))
             results.append(
                 Result(
                     title=name,
@@ -4359,12 +4427,7 @@ class ArgusPlugin(Plugin):
                     score=1000 - index,
                     group=await tr.text("group.startup"),
                     group_score=100,
-                    tails=[
-                        tail(
-                            enabled_label if enabled else disabled_label,
-                            ResultTailTextCategory.SUCCESS if enabled else ResultTailTextCategory.DEFAULT,
-                        )
-                    ],
+                    tails=tails,
                     actions=actions,
                 )
             )

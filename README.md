@@ -34,10 +34,10 @@ Type `argus` in Wox, followed by an optional command or process name. Run `argus
 | `argus trend [range] [metric]` | Show metric trends over time. Ranges are the same as for `history`; metrics are `cpu`, `temp`, `power`, `mem`, `gpu`, `npu`, `disk`, `net`, and `battery`. Defaults to `24h` and `cpu`, for example `argus trend 7d cpu`. |
 | `argus services [state] [name]` | Search Windows services. State can be `running`, `stopped`, or `all`; a name filter is optional. |
 | `argus group [sort] [name]` | Group processes by program name, with an optional sort resource and name filter. |
-| `argus startup [name]` | Search startup items, optionally filtering by name. |
+| `argus startup [name]` | Search startup items and scheduled tasks, optionally filtering by name. Scheduled tasks show when they run, such as at boot, at sign-in, daily, weekly, or monthly. |
 | `argus help` | Show usage and examples. |
 
-Depending on the selected result, available actions include opening Argus, viewing process details or process history, sorting by another resource, viewing usage history, copying a PID, program path or window titles, and ending a process. Ending a process requires confirmation by default.
+Depending on the selected result, available actions include opening Argus, viewing process details or process history, sorting by another resource, viewing usage history, copying a PID, program path or window titles, and ending a process. Ending a process requires confirmation by default. Process details include the program's signature status and signer when Argus reports them.
 
 ## Settings
 
