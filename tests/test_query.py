@@ -115,6 +115,13 @@ OVERVIEW = {
             "watts": 90.0,
         }
     ],
+    "npus": [
+        {
+            "index": 0,
+            "name": "Ryzen AI NPU",
+            "utilizationPercent": 18.0,
+        }
+    ],
     "disks": [
         {
             "model": "WD_BLACK SN850X",
@@ -150,6 +157,7 @@ HISTORY_METRICS = {
         {"key": "cpuPower", "label": "", "unit": "watts", "group": "cpu", "device": None},
         {"key": "memUsed", "label": "", "unit": "bytes", "group": "memory", "device": None},
         {"key": "gpu", "label": "", "unit": "percent", "group": "gpu", "device": None},
+        {"key": "npu", "label": "", "unit": "percent", "group": "npu", "device": None},
         {"key": "diskRead", "label": "", "unit": "bytesPerSecond", "group": "disk", "device": None},
         {"key": "diskWrite", "label": "", "unit": "bytesPerSecond", "group": "disk", "device": None},
         {"key": "netReceive", "label": "", "unit": "bytesPerSecond", "group": "network", "device": None},
@@ -182,6 +190,7 @@ GROUPED_PROGRAMS = {
             "networkKiBps": 512,
             "gpuPercent": 3.0,
             "gpuMemoryMiB": 512,
+            "npuPercent": 6.0,
         }
     ],
 }
@@ -198,6 +207,8 @@ PROCESS_ROW = {
     "networkKiBps": 2048,
     "gpuPercent": 4.5,
     "gpuMemoryMiB": 768,
+    "npuPercent": 12.5,
+    "npuEngine": "NPU Compute",
 }
 
 PROCESS_DETAIL = {
@@ -219,6 +230,8 @@ PROCESS_DETAIL = {
     "networkSendKiBps": 512,
     "gpuPercent": 4.5,
     "gpuDedicatedMiB": 768,
+    "npuPercent": 12.5,
+    "npuEngine": "NPU Compute",
     "threads": 48,
     "handles": 1200,
     "elevated": False,
@@ -329,6 +342,7 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                         "diskWriteMiB": 512,
                         "networkMiB": 2048,
                         "gpuAveragePercent": 3.0,
+                        "npuAveragePercent": 8.0,
                         "firstSeen": "2026-12-13T08:00:00+08:00",
                         "lastSeen": "2026-12-13T23:00:00+08:00",
                     }
@@ -356,6 +370,15 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                         "unit": "KiB/s",
                         "topProgram": {"name": "chrome.exe", "sharePercent": 40.0},
                     },
+                    {
+                        "kind": "highUsage",
+                        "resource": "npu",
+                        "from": "2026-12-13T16:00:00+08:00",
+                        "to": "2026-12-13T16:10:00+08:00",
+                        "peak": 88.0,
+                        "unit": "%",
+                        "topProgram": {"name": "python.exe", "sharePercent": 90.0},
+                    },
                 ],
             }
         if tool == "get_history_moment":
@@ -367,6 +390,7 @@ def make_plugin(locale: str = "en_US") -> tuple[ArgusPlugin, FakeApi, list[tuple
                     "cpuTemp": 62.5,
                     "cpuPower": 45.2,
                     "gpu": 12.0,
+                    "npu": 7.5,
                     "memUsed": 21.5 * 1024**3,
                     "memTotal": 63.9 * 1024**3,
                     "diskRead": 13054.0,
@@ -476,6 +500,13 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(parse_group_argument("mem chrome"), ("memory", "chrome"))
         self.assertEqual(parse_group_argument("chrome"), ("cpu", "chrome"))
         self.assertEqual(parse_group_argument("net"), ("network", ""))
+        self.assertEqual(parse_query("npu", ""), ("sort:npu", ""))
+        self.assertEqual(parse_query("", "npu chrome"), ("sort:npu", "chrome"))
+        self.assertEqual(parse_group_argument("npu chrome"), ("npu", "chrome"))
+        parsed, metric, valid = parse_trend_argument("7d npu", now)
+        self.assertTrue(valid)
+        self.assertEqual(metric, "npu")
+        self.assertEqual(parsed[3], "7d")  # type: ignore[index]
 
     def test_history_sort_parsing(self) -> None:
         now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -488,6 +519,10 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(sort_by, "cpu")
         self.assertEqual(parse_history_argument("7d foo", now)[0], "invalid")
         self.assertEqual(parse_history_argument("mem", now)[0], "range")
+        kind, _moment, parsed, sort_by = parse_history_argument("7d npu", now)
+        self.assertEqual(kind, "range")
+        self.assertEqual(sort_by, "npu")
+        self.assertEqual(parsed[3], "7d")  # type: ignore[index]
 
     def test_history_range(self) -> None:
         now = datetime(2026, 12, 14, 18, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -1069,7 +1104,8 @@ class TestQueries(unittest.TestCase):
         self.assertEqual([tool for tool, _ in calls], ["get_history_moment"])
         summary = response.results[0]
         self.assertEqual(
-            summary.sub_title, "CPU 80.0% · " + api.tr("history.moment.memory_summary", used="21.5 GiB", total="63.9 GiB") + " · GPU 12.0%"
+            summary.sub_title,
+            "CPU 80.0% · " + api.tr("history.moment.memory_summary", used="21.5 GiB", total="63.9 GiB") + " · GPU 12.0% · NPU 7.5%",
         )
         self.assertNotIn("disk.deadbeef.read", summary.sub_title)
         self.assertNotIn("nic.deadbeef.receive", summary.sub_title)
@@ -1097,6 +1133,111 @@ class TestQueries(unittest.TestCase):
         self.assertEqual([result.title for result in most_results], ["svchost.exe", "chrome.exe"])
         self.assertEqual(most_results[0].sub_title, api.tr("history.moment.most_processes_subtitle", count=85))
         self.assertEqual(most_results[0].tails, [])
+
+    def test_npu_overview_process_detail_and_group(self) -> None:
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "")
+        npu_result = next(result for result in response.results if result.title == "Ryzen AI NPU 18.0%")
+        self.assertEqual(npu_result.sub_title, api.tr("resource.npu"))
+        sort_action = next(action for action in npu_result.actions if action.id == "sort_npu")
+        self.assertEqual(sort_action.name, api.tr("action.sort_processes", resource=api.tr("resource.npu")))
+        assert sort_action.action is not None
+        asyncio.run(sort_action.action(Context.new(), ActionContext()))
+        self.assertEqual(api.changed_queries[-1], "argus npu")
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "", command="npu")
+        self.assertEqual(calls[0], ("list_processes", {"sortBy": "npu", "limit": 15}))
+        result = response.results[0]
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [api.tr("process.tail_npu", value="12.5%"), api.tr("process.tail_cpu", value="18.2%")],
+        )
+        self.assertIn(api.tr("process.preview.npu", value="12.5%"), result.preview.preview_data)
+        self.assertIn("NPU Compute", result.preview.preview_data)
+
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def zero_npu_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            answer = await base_call(tool, arguments)
+            if tool == "list_processes":
+                return {"processes": [{**PROCESS_ROW, "npuPercent": 0.0, "npuEngine": None}]}
+            if tool == "get_process":
+                return {**PROCESS_DETAIL, "npuPercent": 0.0, "npuEngine": None}
+            return answer
+
+        plugin.call_override = zero_npu_call
+        response = run_query(plugin, "", command="npu")
+        result = response.results[0]
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [api.tr("process.tail_cpu", value="18.2%"), api.tr("process.tail_memory", value="1.5G")],
+        )
+        self.assertNotIn(api.tr("process.preview.npu", value="0.0%"), result.preview.preview_data)
+
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "4242", command="pid")
+        preview = response.results[0].preview.preview_data
+        self.assertIn(api.tr("process.preview.npu", value="12.5%"), preview)
+        self.assertIn("NPU Compute", preview)
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "npu", command="group")
+        self.assertEqual(
+            calls[0],
+            ("list_processes", {"sortBy": "npu", "limit": 15, "byName": True}),
+        )
+        result = response.results[0]
+        self.assertEqual(
+            [item.text for item in result.tails],
+            [api.tr("process.tail_npu", value="6.0%"), api.tr("process.tail_cpu", value="12.5%")],
+        )
+        self.assertIn(api.tr("process.preview.npu", value="6.0%"), result.preview.preview_data)
+
+    def test_npu_history_trend_and_moment(self) -> None:
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "7d npu", command="history")
+        self.assertEqual(calls[0][0], "get_history_processes")
+        self.assertEqual(calls[0][1]["sortBy"], "npu")
+        summary = response.results[0]
+        self.assertIn("history_sort_npu", [action.id for action in summary.actions])
+        program = next(result for result in response.results if result.title == "chrome.exe")
+        self.assertEqual(
+            [item.text for item in program.tails],
+            [
+                api.tr("history.process.tail_npu_avg", value="8.0%"),
+                api.tr("history.process.tail_cpu", average="9.5%", peak="88.0%"),
+            ],
+        )
+        self.assertIn(api.tr("history.process.preview.npu", value="8.0%"), program.preview.preview_data)
+        npu_event = next(
+            result
+            for result in response.results
+            if result.title == api.tr("history.event.high_usage_title", resource=api.tr("resource.npu"))
+        )
+        self.assertEqual(npu_event.tails[0].text, api.tr("history.event.peak", value="88.0%"))
+
+        plugin, api, calls = make_plugin()
+        response = run_query(plugin, "7d npu", command="trend")
+        self.assertEqual(calls[1][1]["keys"], ["npu"])
+        self.assertEqual(
+            response.results[0].title,
+            api.tr("history.trend.title", metric=api.tr("resource.npu"), label=api.tr("history.range.7d")),
+        )
+
+        plugin, api, _calls = make_plugin()
+        response = run_query(plugin, "2026-12-13 14:30", command="history")
+        summary = response.results[0]
+        self.assertIn("NPU 7.5%", summary.sub_title)
+        self.assertIn(api.tr("history.moment.preview.npu", usage="7.5%"), summary.preview.preview_data)
+        moment_process = next(result for result in response.results if result.group == api.tr("group.top_processes_at_time"))
+        self.assertIn(api.tr("process.tail_npu", value="12.5%"), [tail.text for tail in moment_process.tails])
+        self.assertIn(
+            api.tr("history.moment.process.preview.npu", value="12.5%"),
+            moment_process.preview.preview_data,
+        )
 
     def test_overview_extended_fields(self) -> None:
         plugin, api, _ = make_plugin()
@@ -1182,7 +1323,7 @@ class TestQueries(unittest.TestCase):
             [
                 keyword,
                 f"{keyword} chrome",
-                f"{keyword} cpu / mem / gpu / disk / net",
+                f"{keyword} cpu / mem / gpu / npu / disk / net",
                 f"{keyword} pid 1234",
                 f"{keyword} history",
                 f"{keyword} trend",
@@ -1195,11 +1336,7 @@ class TestQueries(unittest.TestCase):
 
         overview = run_query(plugin, "", trigger_keyword=keyword)
         self.assertEqual(run_action(overview.results[0], "sort_cpu"), f"{keyword} cpu")
-        history_result = next(
-            result
-            for result in overview.results
-            if any(action.id == "history_yesterday" for action in result.actions)
-        )
+        history_result = next(result for result in overview.results if any(action.id == "history_yesterday" for action in result.actions))
         self.assertEqual(run_action(history_result, "history_yesterday"), f"{keyword} history")
 
         search = run_query(plugin, "chrome", trigger_keyword=keyword)
@@ -1378,6 +1515,7 @@ class TestWidgets(unittest.TestCase):
                 "gpu_temp",
                 "gpu_power",
                 "gpu_vram",
+                "npu",
                 "disk_read",
                 "disk_write",
                 "network_receive",
@@ -1424,7 +1562,7 @@ class TestWidgets(unittest.TestCase):
 
         overview = snapshots[0]
         self.assertEqual(overview["Title"], api.tr("widget.overview.title"))
-        self.assertEqual([gauge["Id"] for gauge in overview["Gauges"]], ["cpu", "memory", "gpu_0"])
+        self.assertEqual([gauge["Id"] for gauge in overview["Gauges"]], ["cpu", "memory", "gpu_0", "npu_0"])
         cpu_gauge = overview["Gauges"][0]
         self.assertEqual(cpu_gauge["Value"], "23.4")
         self.assertEqual(cpu_gauge["Unit"], "%")
@@ -1579,9 +1717,7 @@ class TestWidgets(unittest.TestCase):
                 return {
                     **OVERVIEW,
                     "cpu": {
-                        key: value
-                        for key, value in OVERVIEW["cpu"].items()
-                        if key not in ("packageCelsius", "packageWatts", "clockMHz")
+                        key: value for key, value in OVERVIEW["cpu"].items() if key not in ("packageCelsius", "packageWatts", "clockMHz")
                     },
                     "memory": {key: value for key, value in OVERVIEW["memory"].items() if key != "availableMiB"},
                     "gpus": [
@@ -1628,6 +1764,104 @@ class TestWidgets(unittest.TestCase):
         self.assertEqual((by_id["gpu_power_1"]["Value"], by_id["gpu_power_1"]["Unit"]), ("10.0", "W"))
         self.assertEqual((by_id["gpu_vram_1"]["Value"], by_id["gpu_vram_1"]["Unit"]), ("512", "MiB"))
         self.assertIn("512 MiB / 1.0 GiB", by_id["gpu_vram_1"]["Tooltip"])
+
+    def test_npu_widgets(self) -> None:
+        plugin, api, calls = make_plugin()
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {"InstanceId": "st", "WidgetId": "argus-stats", "Settings": {"metrics": "npu", "limit": "12"}},
+                {"InstanceId": "tp", "WidgetId": "argus-top-processes", "Settings": {"sortBy": "npu", "limit": "6"}},
+                {"InstanceId": "hi", "WidgetId": "argus-history", "Settings": {"range": "24h", "metric": "npu"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+
+        gauges = {gauge["Id"]: gauge for gauge in snapshots["ov"]["Gauges"]}
+        self.assertEqual(gauges["npu_0"]["Label"], api.tr("resource.npu"))
+        self.assertEqual((gauges["npu_0"]["Value"], gauges["npu_0"]["Unit"]), ("18.0", "%"))
+        self.assertAlmostEqual(gauges["npu_0"]["Fraction"], 0.18)
+        self.assertEqual(gauges["npu_0"]["Subtitle"], "Ryzen AI NPU")
+
+        stats = snapshots["st"]
+        self.assertEqual([metric["Id"] for metric in stats["Stats"]], ["npu"])
+        npu_metric = stats["Stats"][0]
+        self.assertEqual(npu_metric["Label"], "Ryzen AI NPU")
+        self.assertEqual((npu_metric["Value"], npu_metric["Unit"]), ("18.0", "%"))
+        self.assertEqual(npu_metric["ActionIds"], ["open_query:argus npu"])
+        self.assertIn("open_query:argus npu", {action["Id"] for action in stats["Actions"]})
+
+        top = snapshots["tp"]
+        self.assertEqual(top["Items"][0]["Accessory"], "12.5%")
+        self.assertEqual(top["TitleAccessory"], [{"Text": api.tr("resource.npu")}])
+        self.assertIn("open_query:argus npu", {action["Id"] for action in top["Actions"]})
+        process_calls = [arguments for tool, arguments in calls if tool == "list_processes"]
+        self.assertIn({"sortBy": "npu", "limit": 6}, process_calls)
+
+        history = snapshots["hi"]
+        self.assertEqual([chart["Id"] for chart in history["Charts"]], ["chart-npu"])
+        self.assertEqual(history["Charts"][0]["Title"], "NPU (%)")
+        self.assertEqual(history["Charts"][0]["Series"]["Min"], 0.0)
+        self.assertEqual(history["Charts"][0]["Series"]["Max"], 100.0)
+        self.assertIn("open_query:argus trend 24h npu", {action["Id"] for action in history["Actions"]})
+        series_calls = [arguments for tool, arguments in calls if tool == "get_history_series"]
+        self.assertEqual(series_calls[-1]["keys"], ["npu"])
+
+    def test_npu_widget_skips_missing_and_expands_multiple(self) -> None:
+        plugin, _api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def partial_overview(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_overview":
+                return {
+                    **OVERVIEW,
+                    "npus": [
+                        {"index": 0, "name": "NPU A", "utilizationPercent": None},
+                        {"index": 1, "name": "NPU B", "utilizationPercent": 10.0},
+                        {"index": 2, "name": "NPU C", "utilizationPercent": 20.0},
+                    ],
+                }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = partial_overview
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {"InstanceId": "st", "WidgetId": "argus-stats", "Settings": {"metrics": "npu", "limit": "12"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        self.assertEqual(
+            [gauge["Id"] for gauge in snapshots["ov"]["Gauges"] if gauge["Id"].startswith("npu")],
+            ["npu_0", "npu_1"],
+        )
+        stats = snapshots["st"]["Stats"]
+        self.assertEqual([metric["Id"] for metric in stats], ["npu", "npu_1"])
+        self.assertEqual([metric["Label"] for metric in stats], ["NPU B 1", "NPU C 2"])
+
+        plugin_no_npu, _api_no_npu, _calls_no_npu = make_plugin()
+        base_no_npu = plugin_no_npu.call_override
+        assert base_no_npu is not None
+
+        async def no_npu(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_overview":
+                return {key: value for key, value in OVERVIEW.items() if key != "npus"}
+            return await base_no_npu(tool, arguments)
+
+        plugin_no_npu.call_override = no_npu
+        result = self._snapshots(
+            plugin_no_npu,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {"InstanceId": "st", "WidgetId": "argus-stats", "Settings": {"metrics": "npu", "limit": "12"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        self.assertFalse([gauge["Id"] for gauge in snapshots["ov"]["Gauges"] if gauge["Id"].startswith("npu")])
+        self.assertEqual(snapshots["st"]["Stats"], [])
 
     def test_processes_snapshot_settings(self) -> None:
         plugin, api, calls = make_plugin()

@@ -82,6 +82,7 @@ SORT_COMMANDS = {
     "mem": "memory",
     "memory": "memory",
     "gpu": "gpu",
+    "npu": "npu",
     "disk": "disk",
     "net": "network",
     "network": "network",
@@ -90,6 +91,7 @@ RESOURCE_KEYS = {
     "cpu": "resource.cpu",
     "memory": "resource.memory",
     "gpu": "resource.gpu",
+    "npu": "resource.npu",
     "disk": "resource.disk",
     "network": "resource.network",
 }
@@ -104,6 +106,7 @@ HISTORY_SORT_ALIASES = {
     "net": "network",
     "network": "network",
     "gpu": "gpu",
+    "npu": "npu",
 }
 HISTORY_SORT_QUERY_TOKENS = {
     "cpu": "cpu",
@@ -112,6 +115,7 @@ HISTORY_SORT_QUERY_TOKENS = {
     "disk": "disk",
     "network": "net",
     "gpu": "gpu",
+    "npu": "npu",
 }
 HISTORY_SORT_RESOURCE_KEYS = {
     "cpu": "resource.cpu",
@@ -120,6 +124,7 @@ HISTORY_SORT_RESOURCE_KEYS = {
     "disk": "resource.disk",
     "network": "resource.network",
     "gpu": "resource.gpu",
+    "npu": "resource.npu",
 }
 
 TREND_METRIC_ALIASES = {
@@ -130,6 +135,7 @@ TREND_METRIC_ALIASES = {
     "mem": "mem",
     "memory": "mem",
     "gpu": "gpu",
+    "npu": "npu",
     "disk": "disk",
     "net": "net",
     "network": "net",
@@ -141,6 +147,7 @@ TREND_METRIC_PRESETS = {
     "power": ["cpuPower"],
     "mem": ["memUsed"],
     "gpu": ["gpu"],
+    "npu": ["npu"],
     "disk": ["diskRead", "diskWrite"],
     "net": ["netReceive", "netSend"],
     "battery": ["battery"],
@@ -151,6 +158,7 @@ TREND_METRIC_LABEL_KEYS = {
     "power": "history.trend.metric.power",
     "mem": "resource.memory",
     "gpu": "resource.gpu",
+    "npu": "resource.npu",
     "disk": "resource.disk",
     "net": "resource.network",
     "battery": "history.trend.metric.battery",
@@ -178,6 +186,7 @@ MOMENT_SYSTEM_UNITS = {
     "memUsed": "bytes",
     "memTotal": "bytes",
     "gpu": "percent",
+    "npu": "percent",
     "diskRead": "bytesPerSecond",
     "diskWrite": "bytesPerSecond",
     "netReceive": "bytesPerSecond",
@@ -200,6 +209,7 @@ WIDGET_PROCESS_SORTS = {
     "mem": ("memory", "mem"),
     "memory": ("memory", "mem"),
     "gpu": ("gpu", "gpu"),
+    "npu": ("npu", "npu"),
     "disk": ("disk", "disk"),
     "net": ("network", "net"),
     "network": ("network", "net"),
@@ -216,6 +226,7 @@ WIDGET_STATS_METRIC_ORDER = (
     "gpu_temp",
     "gpu_power",
     "gpu_vram",
+    "npu",
     "disk_read",
     "disk_write",
     "network_receive",
@@ -1172,7 +1183,7 @@ def parse_service_argument(argument: str) -> tuple[str, str]:
 
 
 def parse_group_argument(argument: str) -> tuple[str, str]:
-    """Return (sort_by, name_filter) from `[cpu|mem|gpu|disk|net] [name]`."""
+    """Return (sort_by, name_filter) from `[cpu|mem|gpu|npu|disk|net] [name]`."""
     parts = argument.strip().split(None, 1)
     if parts and parts[0].lower() in HISTORY_SORT_ALIASES:
         sort_by = HISTORY_SORT_ALIASES[parts[0].lower()]
@@ -1425,6 +1436,25 @@ class ArgusPlugin(Plugin):
                 }
             )
 
+        for npu in overview.get("npus") or []:
+            if not isinstance(npu, dict):
+                continue
+            npu_usage = _num(npu.get("utilizationPercent"))
+            if npu_usage is None:
+                continue
+            npu_name = str(npu.get("name") or await tr.text("resource.npu"))
+            gauges.append(
+                {
+                    "Id": f"npu_{len([g for g in gauges if str(g.get('Id', '')).startswith('npu')])}",
+                    "Label": await tr.text("resource.npu"),
+                    "Value": fmt_percent_value(npu_usage),
+                    "Unit": "%",
+                    "Fraction": fraction(npu_usage),
+                    "Subtitle": npu_name,
+                    "Tooltip": f"{npu_name} · {fmt_percent(npu_usage)}",
+                }
+            )
+
         actions: list[WidgetAction] = []
         open_action = await self._widget_open_argus_action(ctx)
         if open_action is not None:
@@ -1486,6 +1516,7 @@ class ArgusPlugin(Plugin):
         cpu_query_action = self._widget_query_action(keyword, "cpu")
         memory_query_action = self._widget_query_action(keyword, "mem")
         gpu_query_action = self._widget_query_action(keyword, "gpu")
+        npu_query_action = self._widget_query_action(keyword, "npu")
         disk_query_action = self._widget_query_action(keyword, "disk")
         network_query_action = self._widget_query_action(keyword, "net")
         query_actions = {
@@ -1494,6 +1525,7 @@ class ArgusPlugin(Plugin):
                 cpu_query_action,
                 memory_query_action,
                 gpu_query_action,
+                npu_query_action,
                 disk_query_action,
                 network_query_action,
             )
@@ -1685,6 +1717,27 @@ class ArgusPlugin(Plugin):
                     },
                 )
 
+        npus = [(npu, _num(npu.get("utilizationPercent"))) for npu in overview.get("npus") or [] if isinstance(npu, dict)]
+        npus = [(npu, usage) for npu, usage in npus if usage is not None]
+        npu_action = npu_query_action["Id"]
+        multiple_npus = len(npus) > 1
+        for npu_index, (npu, npu_usage) in enumerate(npus):
+            npu_id_suffix = "" if npu_index == 0 else f"_{npu_index}"
+            npu_label_suffix = f" {npu_index + 1}" if multiple_npus else ""
+            npu_name = str(npu.get("name") or await tr.text("resource.npu"))
+            npu_metric_label = npu_name + npu_label_suffix
+            add_metric(
+                "npu",
+                {
+                    "Id": f"npu{npu_id_suffix}",
+                    "Label": npu_metric_label,
+                    "Value": fmt_percent_value(npu_usage),
+                    "Unit": "%",
+                    "Tooltip": f"{npu_metric_label} · {fmt_percent(npu_usage)}",
+                    "ActionIds": [npu_action],
+                },
+            )
+
         disks = [d for d in overview.get("disks") or [] if isinstance(d, dict)]
         disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
         disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
@@ -1843,6 +1896,8 @@ class ArgusPlugin(Plugin):
             return fmt_mib_compact(row.get("memoryMiB"))
         if sort_by == "gpu":
             return fmt_percent(row.get("gpuPercent"))
+        if sort_by == "npu":
+            return fmt_percent(row.get("npuPercent"))
         if sort_by == "disk":
             return f"{fmt_kibps(row.get('diskReadKiBps'))} · {fmt_kibps(row.get('diskWriteKiBps'))}"
         if sort_by == "network":
@@ -2325,7 +2380,7 @@ class ArgusPlugin(Plugin):
         rows = [
             ("", "help.overview"),
             ("chrome", "help.search"),
-            ("cpu / mem / gpu / disk / net", "help.sort"),
+            ("cpu / mem / gpu / npu / disk / net", "help.sort"),
             ("pid 1234", "help.pid"),
             ("history", "help.history"),
             ("trend", "help.trend"),
@@ -2470,6 +2525,22 @@ class ArgusPlugin(Plugin):
                     group=group_overview,
                     group_score=100,
                     actions=[open_argus, await sort_action("sort_gpu", "resource.gpu", trigger_query(keyword, "gpu"))],
+                )
+            )
+
+        for npu in overview.get("npus") or []:
+            if not isinstance(npu, dict):
+                continue
+            npu_usage = _num(npu.get("utilizationPercent"))
+            npu_name = str(npu.get("name") or await tr.text("resource.npu"))
+            add(
+                Result(
+                    title=f"{npu_name} {fmt_percent(npu_usage)}",
+                    sub_title=await tr.text("resource.npu"),
+                    icon=icon(),
+                    group=group_overview,
+                    group_score=100,
+                    actions=[open_argus, await sort_action("sort_npu", "resource.npu", trigger_query(keyword, "npu"))],
                 )
             )
 
@@ -2727,10 +2798,12 @@ class ArgusPlugin(Plugin):
         memory = _num(row.get("memoryMiB"))
         gpu = _num(row.get("gpuPercent"))
         vram = _num(row.get("gpuMemoryMiB"))
+        npu = _num(row.get("npuPercent"))
         profiles = {
             "cpu": ("cpu", "memory"),
             "memory": ("memory", "cpu"),
             "gpu": ("gpu", "vram", "cpu", "memory"),
+            "npu": ("npu", "cpu", "memory"),
             "disk": ("disk", "cpu"),
             "network": ("network", "cpu"),
         }
@@ -2750,6 +2823,8 @@ class ArgusPlugin(Plugin):
                 )
             elif metric == "gpu" and gpu is not None and gpu > 0:
                 tails.append(tail(await tr.text("process.tail_gpu", value=fmt_percent(gpu))))
+            elif metric == "npu" and npu is not None and npu > 0:
+                tails.append(tail(await tr.text("process.tail_npu", value=fmt_percent(npu))))
             elif metric == "vram" and vram is not None and vram > 0:
                 tails.append(
                     tail(
@@ -2873,6 +2948,15 @@ class ArgusPlugin(Plugin):
         lines.append(f"- {fmt_pair(row.get('diskReadKiBps'), row.get('diskWriteKiBps'), disk_read, disk_write)}")
         if row.get("networkKiBps") is not None:
             lines.append(await tr.text("process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
+        npu_value = _num(row.get("npuPercent"))
+        if npu_value is None:
+            npu_value = _num((detail or {}).get("npuPercent"))
+        npu_engine = row.get("npuEngine") or (detail or {}).get("npuEngine")
+        if npu_value is not None and (npu_value > 0 or npu_engine):
+            npu_line = await tr.text("process.preview.npu", value=fmt_percent(npu_value))
+            if npu_engine:
+                npu_line += f" · {md_escape_inline(str(npu_engine))}"
+            lines.append(npu_line)
         if detail is None:
             lines.append("")
             lines.append(await tr.text("process.preview.hint"))
@@ -2968,6 +3052,8 @@ class ArgusPlugin(Plugin):
             "networkKiBps": None,
             "gpuPercent": detail.get("gpuPercent"),
             "gpuMemoryMiB": detail.get("gpuDedicatedMiB"),
+            "npuPercent": detail.get("npuPercent"),
+            "npuEngine": detail.get("npuEngine"),
         }
         if detail.get("networkReceiveKiBps") is not None or detail.get("networkSendKiBps") is not None:
             row["networkKiBps"] = (_num(detail.get("networkReceiveKiBps")) or 0) + (_num(detail.get("networkSendKiBps")) or 0)
@@ -2993,6 +3079,7 @@ class ArgusPlugin(Plugin):
         cpu_avg = _num(row.get("cpuAveragePercent"))
         cpu_peak = _num(row.get("cpuPeakPercent"))
         gpu_avg = _num(row.get("gpuAveragePercent"))
+        npu_avg = _num(row.get("npuAveragePercent"))
         memory_peak = _num(row.get("memoryPeakMiB"))
         disk_read = _num(row.get("diskReadMiB"))
         disk_write = _num(row.get("diskWriteMiB"))
@@ -3014,6 +3101,8 @@ class ArgusPlugin(Plugin):
             await add_cpu()
             if len(tails) < 2 and gpu_avg is not None and gpu_avg > 0:
                 tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
+            if len(tails) < 2 and npu_avg is not None and npu_avg > 0:
+                tails.append(tail(await tr.text("history.process.tail_npu_avg", value=fmt_percent(npu_avg))))
         elif sort_by == "cpuPeak":
             if cpu_avg is not None or cpu_peak is not None:
                 tails.append(
@@ -3027,6 +3116,8 @@ class ArgusPlugin(Plugin):
                 )
             if len(tails) < 2 and gpu_avg is not None and gpu_avg > 0:
                 tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
+            if len(tails) < 2 and npu_avg is not None and npu_avg > 0:
+                tails.append(tail(await tr.text("history.process.tail_npu_avg", value=fmt_percent(npu_avg))))
         elif sort_by == "memory":
             if memory_peak is not None:
                 tails.append(
@@ -3066,6 +3157,10 @@ class ArgusPlugin(Plugin):
             if gpu_avg is not None:
                 tails.append(tail(await tr.text("history.process.tail_gpu_avg", value=fmt_percent(gpu_avg))))
             await add_cpu()
+        elif sort_by == "npu":
+            if npu_avg is not None:
+                tails.append(tail(await tr.text("history.process.tail_npu_avg", value=fmt_percent(npu_avg))))
+            await add_cpu()
         else:
             await add_cpu()
         return tails
@@ -3092,6 +3187,9 @@ class ArgusPlugin(Plugin):
         gpu_avg = _num(row.get("gpuAveragePercent"))
         if gpu_avg is not None and gpu_avg > 0:
             lines.append(await tr.text("history.process.preview.gpu", value=fmt_percent(gpu_avg)))
+        npu_avg = _num(row.get("npuAveragePercent"))
+        if npu_avg is not None and npu_avg > 0:
+            lines.append(await tr.text("history.process.preview.npu", value=fmt_percent(npu_avg)))
         if _num(row.get("memoryPeakMiB")) is not None:
             lines.append(await tr.text("history.process.preview.memory", value=fmt_mib(row.get("memoryPeakMiB"))))
         if _num(row.get("diskReadMiB")) is not None or _num(row.get("diskWriteMiB")) is not None:
@@ -3163,7 +3261,7 @@ class ArgusPlugin(Plugin):
         )
         summary_subtitle += await tr.text("history.summary.sort_suffix", resource=sort_resource_label)
         summary_actions: list[ResultAction] = [open_argus]
-        for sort_key in ("cpu", "cpuPeak", "memory", "disk", "network", "gpu"):
+        for sort_key in ("cpu", "cpuPeak", "memory", "disk", "network", "gpu", "npu"):
             sort_label = await tr.text(HISTORY_SORT_RESOURCE_KEYS[sort_key])
             summary_actions.append(
                 self._change_query_action(
@@ -3235,6 +3333,7 @@ class ArgusPlugin(Plugin):
             "cpuTemperature": "resource.cpu_temperature",
             "memory": "resource.memory",
             "gpu": "resource.gpu",
+            "npu": "resource.npu",
             "network": "resource.network",
             "disk": "resource.disk",
         }
@@ -3515,6 +3614,9 @@ class ArgusPlugin(Plugin):
         gpu = _num(row.get("gpuPercent"))
         if gpu is not None and gpu > 0:
             lines.append(await tr.text("history.moment.process.preview.gpu", value=fmt_percent(gpu)))
+        npu = _num(row.get("npuPercent"))
+        if npu is not None and npu > 0:
+            lines.append(await tr.text("history.moment.process.preview.npu", value=fmt_percent(npu)))
         if _num(row.get("memoryMiB")) is not None:
             lines.append(await tr.text("history.moment.process.preview.memory", value=fmt_mib(row.get("memoryMiB"))))
         if _num(row.get("diskReadKiBps")) is not None or _num(row.get("diskWriteKiBps")) is not None:
@@ -3559,6 +3661,8 @@ class ArgusPlugin(Plugin):
             )
         if _num(system.get("gpu")) is not None:
             summary_parts.append(f"GPU {fmt_quantity(system.get('gpu'), 'percent')}")
+        if _num(system.get("npu")) is not None:
+            summary_parts.append(f"NPU {fmt_quantity(system.get('npu'), 'percent')}")
         system_text = " · ".join(summary_parts) or await tr.text("history.moment.subtitle_default", count=answer.get("programCount") or 0)
 
         preview_lines = [await tr.text("history.moment.preview.title", time=f"{moment:%Y-%m-%d %H:%M}")]
@@ -3594,6 +3698,8 @@ class ArgusPlugin(Plugin):
             )
         if _num(system.get("gpu")) is not None:
             preview_lines.append(await tr.text("history.moment.preview.gpu", usage=fmt_quantity(system.get("gpu"), "percent")))
+        if _num(system.get("npu")) is not None:
+            preview_lines.append(await tr.text("history.moment.preview.npu", usage=fmt_quantity(system.get("npu"), "percent")))
         if _num(system.get("diskRead")) is not None or _num(system.get("diskWrite")) is not None:
             preview_lines.append(
                 await tr.text(
@@ -3633,6 +3739,9 @@ class ArgusPlugin(Plugin):
             gpu = _num(row.get("gpuPercent"))
             if gpu is not None and gpu > 0:
                 moment_tails.append(tail(await tr.text("process.tail_gpu", value=fmt_percent(gpu))))
+            npu = _num(row.get("npuPercent"))
+            if npu is not None and npu > 0:
+                moment_tails.append(tail(await tr.text("process.tail_npu", value=fmt_percent(npu))))
             results.append(
                 Result(
                     title=name,
@@ -3824,6 +3933,9 @@ class ArgusPlugin(Plugin):
             ]
             if row.get("networkKiBps") is not None:
                 preview_lines.append(await tr.text("process.preview.network", value=fmt_kibps(row.get("networkKiBps"))))
+            group_npu = _num(row.get("npuPercent"))
+            if group_npu is not None and group_npu > 0:
+                preview_lines.append(await tr.text("process.preview.npu", value=fmt_percent(group_npu)))
             preview_lines.extend(["", await tr.text("group.preview_hint")])
             query_text = trigger_query(keyword, name if sort_by == "cpu" else f"{sort_token} {name}")
             results.append(

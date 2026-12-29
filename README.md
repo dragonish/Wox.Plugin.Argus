@@ -1,6 +1,6 @@
 # Argus
 
-Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus task manager](https://argustask.com/) into your launcher. It lets you view a system overview, search and sort processes, inspect process details, review usage history and trends, and search Windows services and startup items.
+Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus task manager](https://argustask.com/) into your launcher. It lets you view a system overview, search and sort processes, inspect process details, follow GPU and NPU usage, review usage history and trends, and search Windows services and startup items.
 
 ![Argus plugin in Wox showing the argus help command](screenshot.jpg)
 
@@ -9,7 +9,7 @@ Argus is a [Wox](https://www.woxlauncher.com/) plugin that brings the [Argus tas
 - Windows
 - Wox 2.5.3 or later (required for homepage widgets)
 - Argus task manager installed and running (keeping it in the system tray is enough)
-- Argus v0.9.0 or later is recommended: window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without window titles
+- Argus v0.10.0 or later is recommended: NPU usage, NPU sorting and trends require v0.10.0 or later; window titles in process details and the **Copy window titles** action require v0.9.0 or later. Older versions remain supported without those features
 - **Allow AI client access** enabled in the Argus settings
 - If `argus.exe` is not detected automatically, set its path in the plugin settings
 
@@ -27,10 +27,10 @@ Type `argus` in Wox, followed by an optional command or process name. Run `argus
 | --- | --- |
 | `argus` | Show the system overview and the processes using the most resources. |
 | `argus <name>` | Search processes by name, for example `argus chrome`. |
-| `argus <resource> [name]` | Sort processes by `cpu`, `mem`, `gpu`, `disk`, or `net`, optionally filtering by name. `memory` and `network` are accepted as aliases. |
+| `argus <resource> [name]` | Sort processes by `cpu`, `mem`, `gpu`, `npu`, `disk`, or `net`, optionally filtering by name. `memory` and `network` are accepted as aliases. |
 | `argus pid <pid>` | Show details for a process, for example `argus pid 1234`. |
-| `argus history [range] [sort]` | View usage history. Ranges are `today`, `yesterday`, `7d`, `30d`, `1h`, `24h`, a date such as `2026-12-13`, or a point in time such as `2026-12-13 14:30` or `14:30`. Sort keys are `cpu`, `peak`, `mem`, `disk`, `net`, and `gpu`. Defaults to `yesterday`, sorted by `cpu`. |
-| `argus trend [range] [metric]` | Show metric trends over time. Ranges are the same as for `history`; metrics are `cpu`, `temp`, `power`, `mem`, `gpu`, `disk`, `net`, and `battery`. Defaults to `24h` and `cpu`, for example `argus trend 7d cpu`. |
+| `argus history [range] [sort]` | View usage history. Ranges are `today`, `yesterday`, `7d`, `30d`, `1h`, `24h`, a date such as `2026-12-13`, or a point in time such as `2026-12-13 14:30` or `14:30`. Sort keys are `cpu`, `peak`, `mem`, `disk`, `net`, `gpu`, and `npu`. Defaults to `yesterday`, sorted by `cpu`. |
+| `argus trend [range] [metric]` | Show metric trends over time. Ranges are the same as for `history`; metrics are `cpu`, `temp`, `power`, `mem`, `gpu`, `npu`, `disk`, `net`, and `battery`. Defaults to `24h` and `cpu`, for example `argus trend 7d cpu`. |
 | `argus services [state] [name]` | Search Windows services. State can be `running`, `stopped`, or `all`; a name filter is optional. |
 | `argus group [sort] [name]` | Group processes by program name, with an optional sort resource and name filter. |
 | `argus startup [name]` | Search startup items, optionally filtering by name. |
@@ -50,9 +50,9 @@ On Wox 2.5.3 or later, enable **Homepage** as the start page with widgets turned
 
 | Widget | Template | Shows | Options |
 | --- | --- | --- | --- |
-| **System Load** | `gauges` | CPU, memory and GPU utilization gauges | — |
-| **System Readings** | `stats` | CPU, memory, GPU, disk, network, process, thread, handle and uptime readings; choose which readings to show, the count (up to 12) and their order | — |
-| **Top Processes** | `list` | Highest-usage processes with PID and usage | Sort by `cpu`, `mem`, `gpu`, `disk`, or `net`; process count `3`, `6`, `9`, or `12` |
-| **Usage History** | `charts` | Historical trend line charts from Argus history | Time range `1h`, `24h`, `7d`, or `30d`; metric `cpu`, `temp`, `power`, `mem`, `gpu`, `disk`, `net`, or `battery` |
+| **System Load** | `gauges` | CPU, memory, GPU and NPU utilization gauges | — |
+| **System Readings** | `stats` | CPU, memory, GPU, NPU, disk, network, process, thread, handle and uptime readings; choose which readings to show, the count (up to 12) and their order | — |
+| **Top Processes** | `list` | Highest-usage processes with PID and usage | Sort by `cpu`, `mem`, `gpu`, `npu`, `disk`, or `net`; process count `3`, `6`, `9`, or `12` |
+| **Usage History** | `charts` | Historical trend line charts from Argus history | Time range `1h`, `24h`, `7d`, or `30d`; metric `cpu`, `temp`, `power`, `mem`, `gpu`, `npu`, `disk`, `net`, or `battery` |
 
 Press Enter on a card to open Argus; card actions can also jump straight to the matching `argus` query, process details, or history trend.
