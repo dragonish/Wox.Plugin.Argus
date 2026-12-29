@@ -20,10 +20,12 @@ from src.main import (
     Translator,
     clean_window_titles,
     find_argus_executable,
+    fmt_count,
     fmt_duration_seconds,
     fmt_kibps,
     fmt_mib,
     fmt_mib_compact,
+    fmt_pair,
     fmt_quantity,
     fmt_quantity_with_unit,
     fmt_time_range,
@@ -38,9 +40,11 @@ from src.main import (
     parse_query,
     parse_service_argument,
     parse_trend_argument,
+    series_has_values,
     split_kibps,
     split_mib,
     split_quantity,
+    sum_known,
     truncate_window_title,
     unit_symbol,
 )
@@ -558,6 +562,15 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(fmt_mib_compact(1536), "1.5G")
         self.assertEqual(fmt_mib_compact(1024 * 1024), "1.0T")
         self.assertEqual(fmt_mib_compact(None), "—")
+        self.assertEqual(fmt_pair(None, None, "Read", "Write"), "—")
+        self.assertEqual(fmt_pair(512, None, "Read", "Write"), "Read 512 KiB/s · Write —")
+        self.assertIsNone(sum_known([None, None]))
+        self.assertEqual(sum_known([None, 0, 1024]), 1024)
+        self.assertEqual(fmt_count(None), "—")
+        self.assertEqual(fmt_count(0), "0")
+        self.assertTrue(series_has_values({"mean": [None, 4.0]}))
+        self.assertFalse(series_has_values({"mean": [None], "max": [None]}))
+        self.assertFalse(series_has_values(None))
         self.assertEqual(
             fmt_time_range("2026-12-13T08:00:00+08:00", "2026-12-13T23:00:00+08:00"),
             "12-13 08:00–23:00",
@@ -1239,6 +1252,295 @@ class TestQueries(unittest.TestCase):
             moment_process.preview.preview_data,
         )
 
+    def test_null_process_rows_and_details(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        null_row = {
+            "pid": 5000,
+            "name": "new.exe",
+            "description": None,
+            "startedAt": None,
+            "cpuPercent": None,
+            "memoryMiB": None,
+            "diskReadKiBps": None,
+            "diskWriteKiBps": None,
+            "networkKiBps": None,
+            "gpuPercent": None,
+            "gpuMemoryMiB": None,
+            "npuPercent": None,
+            "npuEngine": None,
+        }
+        null_detail = {
+            "pid": 5000,
+            "name": "new.exe",
+            "description": None,
+            "company": None,
+            "version": None,
+            "path": None,
+            "startedAt": None,
+            "parent": None,
+            "children": None,
+            "windows": [],
+            "cpuPercent": None,
+            "privateMemoryMiB": None,
+            "diskReadKiBps": None,
+            "diskWriteKiBps": None,
+            "networkReceiveKiBps": None,
+            "networkSendKiBps": None,
+            "gpuPercent": None,
+            "gpuDedicatedMiB": None,
+            "npuPercent": None,
+            "npuEngine": None,
+            "threads": None,
+            "handles": None,
+            "elevated": None,
+            "suspended": None,
+            "efficiencyMode": None,
+        }
+
+        async def null_process_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "list_processes":
+                return {"matched": 1, "shown": 1, "processes": [null_row]}
+            if tool == "get_process" and arguments.get("pid") == 5000:
+                return null_detail
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_process_call
+        runtime_line = api.tr("process.preview.runtime", threads="—", handles="—", started="—")
+        response = run_query(plugin, "", command="cpu")
+        result = response.results[0]
+        self.assertEqual(result.title, "new.exe")
+        self.assertEqual(result.tails, [])
+        self.assertIn(runtime_line, result.preview.preview_data)
+        self.assertNotIn("0.0%", result.preview.preview_data)
+        response = run_query(plugin, "", command="npu")
+        self.assertEqual(response.results[0].tails, [])
+        response = run_query(plugin, "5000", command="pid")
+        result = response.results[0]
+        self.assertIn(runtime_line, result.preview.preview_data)
+        action_ids = {action.id for action in result.actions}
+        self.assertNotIn("copy_path", action_ids)
+        self.assertNotIn("open_folder", action_ids)
+        self.assertNotIn(api.tr("process.state.elevated"), result.preview.preview_data)
+
+    def test_null_group_history_and_moment_rows(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        null_row = {
+            "pid": 5000,
+            "name": "new.exe",
+            "description": None,
+            "startedAt": None,
+            "cpuPercent": None,
+            "memoryMiB": None,
+            "diskReadKiBps": None,
+            "diskWriteKiBps": None,
+            "networkKiBps": None,
+            "gpuPercent": None,
+            "gpuMemoryMiB": None,
+            "npuPercent": None,
+            "npuEngine": None,
+        }
+
+        async def null_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "list_processes" and arguments.get("byName"):
+                return {
+                    "matched": 3,
+                    "groups": 1,
+                    "programs": [
+                        {
+                            "name": "new.exe",
+                            "processes": 3,
+                            "cpuPercent": None,
+                            "memoryMiB": None,
+                            "diskReadKiBps": None,
+                            "diskWriteKiBps": None,
+                            "networkKiBps": None,
+                            "gpuPercent": None,
+                            "gpuMemoryMiB": None,
+                            "npuPercent": None,
+                        }
+                    ],
+                }
+            if tool == "get_history_processes":
+                return {
+                    "recordedSeconds": None,
+                    "listed": 1,
+                    "processes": [
+                        {
+                            "name": "new.exe",
+                            "pid": 5000,
+                            "cpuAveragePercent": None,
+                            "cpuPeakPercent": None,
+                            "memoryPeakMiB": None,
+                            "diskReadMiB": None,
+                            "diskWriteMiB": None,
+                            "networkMiB": None,
+                            "gpuAveragePercent": None,
+                            "npuAveragePercent": None,
+                            "firstSeen": None,
+                            "lastSeen": None,
+                        }
+                    ],
+                }
+            if tool == "get_history_moment":
+                return {
+                    "at": arguments["at"],
+                    "spanSeconds": None,
+                    "system": {
+                        "cpu": None,
+                        "cpuTemp": None,
+                        "cpuPower": None,
+                        "gpu": None,
+                        "npu": None,
+                        "memUsed": None,
+                        "memTotal": None,
+                        "diskRead": None,
+                        "diskWrite": None,
+                        "netReceive": None,
+                        "netSend": None,
+                    },
+                    "programCount": 0,
+                    "processes": [null_row],
+                    "mostProcesses": [{"name": "x.exe", "processes": None}],
+                }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_call
+        response = run_query(plugin, "", command="group")
+        result = response.results[0]
+        self.assertEqual(result.tails, [])
+        self.assertIn(
+            api.tr("process.preview.stats", cpu="—", memory="—", gpu="—", vram="—"),
+            result.preview.preview_data,
+        )
+        self.assertNotIn("0.0%", result.preview.preview_data)
+
+        response = run_query(plugin, "7d npu", command="history")
+        program = next(result for result in response.results if result.title == "new.exe")
+        self.assertEqual(program.tails, [])
+        self.assertEqual(program.sub_title, api.tr("history.process.subtitle", pid=5000, range="—"))
+        self.assertNotIn("None", program.preview.preview_data)
+
+        response = run_query(plugin, "2026-12-13 14:30", command="history")
+        summary = response.results[0]
+        self.assertEqual(summary.sub_title, api.tr("history.moment.subtitle_default", count=0))
+        self.assertNotIn("None", summary.preview.preview_data)
+        moment_process = next(result for result in response.results if result.group == api.tr("group.top_processes_at_time"))
+        self.assertEqual(moment_process.tails, [])
+        self.assertNotIn("None", moment_process.preview.preview_data)
+        most = next(result for result in response.results if result.title == "x.exe")
+        self.assertEqual(most.sub_title, api.tr("history.moment.most_processes_subtitle", count="—"))
+
+    def test_null_trend_series(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def null_series(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_history_series":
+                keys = [str(key) for key in arguments.get("keys") or []]
+                at = [
+                    "2026-12-14T00:00:00+08:00",
+                    "2026-12-14T01:00:00+08:00",
+                    "2026-12-14T02:00:00+08:00",
+                ]
+                if keys == ["cpu"]:
+                    return {
+                        "bucketSeconds": 3600,
+                        "at": at,
+                        "series": {
+                            "cpu": {
+                                "unit": "percent",
+                                "mean": [None, 4.0, None],
+                                "max": [None, 8.0, None],
+                            }
+                        },
+                        "gaps": [],
+                    }
+                if keys == ["npu"]:
+                    return {
+                        "bucketSeconds": 3600,
+                        "at": at,
+                        "series": {
+                            "npu": {
+                                "unit": "percent",
+                                "mean": [None, None, None],
+                                "max": [None, None, None],
+                            }
+                        },
+                        "gaps": [],
+                    }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_series
+        response = run_query(plugin, "7d cpu", command="trend")
+        summary = response.results[0]
+        self.assertIn("░░░░░░░░░░ avg — max —", summary.preview.preview_data)
+        first = next(result for result in response.results if result.title.startswith("12-14 00:00"))
+        self.assertEqual(first.sub_title, api.tr("history.trend.bucket_mean", label="", mean="—"))
+        self.assertEqual(first.tails[0].text, api.tr("history.trend.tail_peak", label="", value="—"))
+        second = next(result for result in response.results if result.title.startswith("12-14 01:00"))
+        self.assertEqual(second.sub_title, api.tr("history.trend.bucket_mean", label="", mean="4.0%"))
+        self.assertEqual(second.tails[0].text, api.tr("history.trend.tail_peak", label="", value="8.0%"))
+
+        response = run_query(plugin, "7d npu", command="trend")
+        self.assertEqual(response.results[0].title, api.tr("history.trend.unavailable_title"))
+
+    def test_null_service_pid_and_startup_program(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def null_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "list_services":
+                return {
+                    "total": 1,
+                    "running": 1,
+                    "matched": 1,
+                    "services": [
+                        {
+                            "name": "Svc",
+                            "displayName": "Service X",
+                            "state": "running",
+                            "startType": "auto",
+                            "pid": None,
+                            "sharedProcess": False,
+                        }
+                    ],
+                }
+            if tool == "list_startup_items":
+                return {
+                    "items": [
+                        {
+                            "name": "Thing",
+                            "publisher": None,
+                            "enabled": True,
+                            "location": None,
+                            "needsAdmin": False,
+                            "programExists": False,
+                            "program": None,
+                        }
+                    ]
+                }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_call
+        response = run_query(plugin, "svc", command="services")
+        result = response.results[0]
+        self.assertEqual(result.title, "Service X")
+        self.assertNotIn("PID", result.sub_title)
+        self.assertNotIn("view_host_process", {action.id for action in result.actions})
+
+        response = run_query(plugin, "thing", command="startup")
+        result = response.results[0]
+        action_ids = {action.id for action in result.actions}
+        self.assertNotIn("copy_path", action_ids)
+        self.assertNotIn("open_folder", action_ids)
+        self.assertIn(api.tr("startup.program_missing"), result.sub_title)
+
     def test_overview_extended_fields(self) -> None:
         plugin, api, _ = make_plugin()
         response = run_query(plugin, "")
@@ -1862,6 +2164,192 @@ class TestWidgets(unittest.TestCase):
         snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
         self.assertFalse([gauge["Id"] for gauge in snapshots["ov"]["Gauges"] if gauge["Id"].startswith("npu")])
         self.assertEqual(snapshots["st"]["Stats"], [])
+
+    def test_null_history_series_widget(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+
+        async def null_series(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_history_series":
+                keys = [str(key) for key in arguments.get("keys") or []]
+                at = [
+                    "2026-12-14T00:00:00+08:00",
+                    "2026-12-14T01:00:00+08:00",
+                    "2026-12-14T02:00:00+08:00",
+                ]
+                if keys == ["cpu"]:
+                    return {
+                        "bucketSeconds": 3600,
+                        "at": at,
+                        "series": {
+                            "cpu": {
+                                "unit": "percent",
+                                "mean": [None, 4.0, None],
+                                "max": [None, 8.0, None],
+                            }
+                        },
+                        "gaps": [],
+                    }
+                if keys == ["npu"]:
+                    return {
+                        "bucketSeconds": 3600,
+                        "at": at,
+                        "series": {
+                            "npu": {
+                                "unit": "percent",
+                                "mean": [None, None, None],
+                                "max": [None, None, None],
+                            }
+                        },
+                        "gaps": [],
+                    }
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_series
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "cpu", "WidgetId": "argus-history", "Settings": {}},
+                {"InstanceId": "npu", "WidgetId": "argus-history", "Settings": {"metric": "npu"}},
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        cpu_snapshot = snapshots["cpu"]
+        self.assertEqual([chart["Id"] for chart in cpu_snapshot["Charts"]], ["chart-cpu"])
+        chart = cpu_snapshot["Charts"][0]
+        self.assertEqual(chart["Title"], "CPU (%)")
+        self.assertEqual([point["Value"] for point in chart["Series"]["Points"]], [None, 4.0, None])
+        self.assertEqual((chart["Series"]["Min"], chart["Series"]["Max"]), (0.0, 100.0))
+        npu_snapshot = snapshots["npu"]
+        self.assertEqual(npu_snapshot["Charts"], [])
+        self.assertEqual(npu_snapshot["EmptyState"]["Title"], api.tr("widget.history.empty_title"))
+
+    def test_null_overview_and_stats_widget(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        null_overview = {
+            **OVERVIEW,
+            "cpu": {**OVERVIEW["cpu"], "clockMHz": None, "packageCelsius": None, "packageWatts": None},
+            "memory": {**OVERVIEW["memory"], "availableMiB": None},
+            "gpus": [
+                {
+                    "name": "RTX 4070",
+                    "usagePercent": 12.0,
+                    "dedicatedUsedMiB": None,
+                    "dedicatedTotalMiB": None,
+                    "sharedUsedMiB": None,
+                    "celsius": None,
+                    "watts": None,
+                }
+            ],
+            "npus": [{"index": 0, "name": "NPU X", "utilizationPercent": None}],
+            "disks": [
+                {
+                    "model": "Disk X",
+                    "volumes": [],
+                    "ssd": None,
+                    "sizeGiB": None,
+                    "activePercent": None,
+                    "readKiBps": None,
+                    "writeKiBps": None,
+                    "responseMs": None,
+                    "celsius": None,
+                }
+            ],
+            "networkAdapters": [
+                {
+                    "name": "Ethernet",
+                    "description": "NIC X",
+                    "kind": None,
+                    "receiveKiBps": None,
+                    "sendKiBps": None,
+                    "linkMbps": None,
+                }
+            ],
+            "processes": {"count": None, "threads": None, "handles": None},
+            "uptimeHours": None,
+            "history": {"recording": True, "from": None, "to": None},
+        }
+
+        async def null_overview_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_overview":
+                return null_overview
+            return await base_call(tool, arguments)
+
+        plugin.call_override = null_overview_call
+        response = run_query(plugin, "")
+        disk_result = next(result for result in response.results if result.title.startswith("Disk "))
+        self.assertEqual(disk_result.title, api.tr("overview.disk.title", traffic="—"))
+        network_result = next(result for result in response.results if result.title.startswith("Network "))
+        self.assertEqual(network_result.title, api.tr("overview.network.title", traffic="—"))
+        self.assertNotIn("0 B/s", disk_result.title + network_result.title)
+        self.assertNotIn("0 B/s", disk_result.preview.preview_data + network_result.preview.preview_data)
+        npu_result = next(result for result in response.results if result.title == "NPU X —")
+        self.assertEqual(npu_result.sub_title, api.tr("resource.npu"))
+        processes_result = next(result for result in response.results if result.title == api.tr("overview.processes.title", count="—"))
+        self.assertIn("Threads —", processes_result.sub_title)
+        self.assertIn("Handles —", processes_result.sub_title)
+
+        result = self._snapshots(
+            plugin,
+            [
+                {"InstanceId": "ov", "WidgetId": "argus-overview", "Settings": {}},
+                {
+                    "InstanceId": "st",
+                    "WidgetId": "argus-stats",
+                    "Settings": {
+                        "metrics": (
+                            "cpu,memory,gpu,disk_read,disk_write,network_receive," "network_send,npu,threads,handles,uptime,processes"
+                        ),
+                        "limit": "12",
+                    },
+                },
+            ],
+        )
+        snapshots = {snapshot["InstanceId"]: snapshot for snapshot in result["Snapshots"]}
+        self.assertEqual([gauge["Id"] for gauge in snapshots["ov"]["Gauges"]], ["cpu", "memory", "gpu_0"])
+        self.assertEqual(
+            [metric["Id"] for metric in snapshots["st"]["Stats"]],
+            ["cpu", "memory", "gpu", "processes"],
+        )
+
+    def test_partial_null_disk_and_network_rates(self) -> None:
+        plugin, api, _calls = make_plugin()
+        base_call = plugin.call_override
+        assert base_call is not None
+        partial_overview = {
+            **OVERVIEW,
+            "disks": [{**OVERVIEW["disks"][0], "readKiBps": 100.0, "writeKiBps": None}],
+            "networkAdapters": [],
+        }
+
+        async def partial_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool == "get_overview":
+                return partial_overview
+            return await base_call(tool, arguments)
+
+        plugin.call_override = partial_call
+        response = run_query(plugin, "")
+        disk_result = next(result for result in response.results if result.title.startswith("Disk "))
+        self.assertIn(f"{api.tr('label.read')} 100 KiB/s", disk_result.title)
+        self.assertIn(f"{api.tr('label.write')} —", disk_result.title)
+        network_result = next(result for result in response.results if result.title.startswith("Network "))
+        self.assertEqual(network_result.title, api.tr("overview.network.title", traffic="—"))
+        result = self._snapshots(
+            plugin,
+            [
+                {
+                    "InstanceId": "st",
+                    "WidgetId": "argus-stats",
+                    "Settings": {"metrics": "disk_read,disk_write,network_receive,network_send", "limit": "12"},
+                }
+            ],
+        )
+        stats = result["Snapshots"][0]["Stats"]
+        self.assertEqual([metric["Id"] for metric in stats], ["disk_read"])
+        self.assertEqual((stats[0]["Value"], stats[0]["Unit"]), ("100", "KiB/s"))
 
     def test_processes_snapshot_settings(self) -> None:
         plugin, api, calls = make_plugin()

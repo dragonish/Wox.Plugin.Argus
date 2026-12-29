@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -519,6 +519,31 @@ def _num(value: Any) -> float | None:
         return None
 
 
+def sum_known(values: Iterable[Any]) -> float | None:
+    """Sum the numeric values, or None when none of them is a number."""
+    numbers = [number for value in values if (number := _num(value)) is not None]
+    return sum(numbers) if numbers else None
+
+
+def fmt_count(value: Any) -> str:
+    if value is None:
+        return "—"
+    number = _num(value)
+    if number is None:
+        return str(value)
+    return f"{number:.0f}"
+
+
+def series_has_values(info: Any) -> bool:
+    if not isinstance(info, dict):
+        return False
+    for field in ("mean", "max"):
+        values = info.get(field)
+        if isinstance(values, list) and any(_num(value) is not None for value in values):
+            return True
+    return False
+
+
 def fmt_percent(value: Any) -> str:
     number = _num(value)
     return "—" if number is None else f"{number:.1f}%"
@@ -682,6 +707,8 @@ def split_mib(value: Any) -> tuple[str, str]:
 
 
 def fmt_pair(down: Any, up: Any, down_label: str, up_label: str) -> str:
+    if _num(down) is None and _num(up) is None:
+        return "—"
     return f"{down_label} {fmt_kibps(down)} · {up_label} {fmt_kibps(up)}"
 
 
@@ -1739,75 +1766,80 @@ class ArgusPlugin(Plugin):
             )
 
         disks = [d for d in overview.get("disks") or [] if isinstance(d, dict)]
-        disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
-        disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
+        disk_read = sum_known(d.get("readKiBps") for d in disks)
+        disk_write = sum_known(d.get("writeKiBps") for d in disks)
         disk_action = disk_query_action["Id"]
-        disk_read_label = await tr.text("widget.stats.disk_read")
-        disk_read_value, disk_read_unit = split_kibps(disk_read)
-        add_metric(
-            "disk_read",
-            {
-                "Id": "disk_read",
-                "Label": disk_read_label,
-                "Value": disk_read_value,
-                "Unit": disk_read_unit,
-                "Tooltip": f"{disk_read_label} · {fmt_kibps(disk_read)}",
-                "ActionIds": [disk_action],
-            },
-        )
-        disk_write_label = await tr.text("widget.stats.disk_write")
-        disk_write_value, disk_write_unit = split_kibps(disk_write)
-        add_metric(
-            "disk_write",
-            {
-                "Id": "disk_write",
-                "Label": disk_write_label,
-                "Value": disk_write_value,
-                "Unit": disk_write_unit,
-                "Tooltip": f"{disk_write_label} · {fmt_kibps(disk_write)}",
-                "ActionIds": [disk_action],
-            },
-        )
+        if disk_read is not None:
+            disk_read_label = await tr.text("widget.stats.disk_read")
+            disk_read_value, disk_read_unit = split_kibps(disk_read)
+            add_metric(
+                "disk_read",
+                {
+                    "Id": "disk_read",
+                    "Label": disk_read_label,
+                    "Value": disk_read_value,
+                    "Unit": disk_read_unit,
+                    "Tooltip": f"{disk_read_label} · {fmt_kibps(disk_read)}",
+                    "ActionIds": [disk_action],
+                },
+            )
+        if disk_write is not None:
+            disk_write_label = await tr.text("widget.stats.disk_write")
+            disk_write_value, disk_write_unit = split_kibps(disk_write)
+            add_metric(
+                "disk_write",
+                {
+                    "Id": "disk_write",
+                    "Label": disk_write_label,
+                    "Value": disk_write_value,
+                    "Unit": disk_write_unit,
+                    "Tooltip": f"{disk_write_label} · {fmt_kibps(disk_write)}",
+                    "ActionIds": [disk_action],
+                },
+            )
 
         adapters = [n for n in overview.get("networkAdapters") or [] if isinstance(n, dict)]
-        net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
-        net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
+        net_rx = sum_known(n.get("receiveKiBps") for n in adapters)
+        net_tx = sum_known(n.get("sendKiBps") for n in adapters)
         network_action = network_query_action["Id"]
-        network_receive_label = await tr.text("widget.stats.network_receive")
-        network_receive_value, network_receive_unit = split_kibps(net_rx)
-        add_metric(
-            "network_receive",
-            {
-                "Id": "network_receive",
-                "Label": network_receive_label,
-                "Value": network_receive_value,
-                "Unit": network_receive_unit,
-                "Tooltip": f"{network_receive_label} · {fmt_kibps(net_rx)}",
-                "ActionIds": [network_action],
-            },
-        )
-        network_send_label = await tr.text("widget.stats.network_send")
-        network_send_value, network_send_unit = split_kibps(net_tx)
-        add_metric(
-            "network_send",
-            {
-                "Id": "network_send",
-                "Label": network_send_label,
-                "Value": network_send_value,
-                "Unit": network_send_unit,
-                "Tooltip": f"{network_send_label} · {fmt_kibps(net_tx)}",
-                "ActionIds": [network_action],
-            },
-        )
+        if net_rx is not None:
+            network_receive_label = await tr.text("widget.stats.network_receive")
+            network_receive_value, network_receive_unit = split_kibps(net_rx)
+            add_metric(
+                "network_receive",
+                {
+                    "Id": "network_receive",
+                    "Label": network_receive_label,
+                    "Value": network_receive_value,
+                    "Unit": network_receive_unit,
+                    "Tooltip": f"{network_receive_label} · {fmt_kibps(net_rx)}",
+                    "ActionIds": [network_action],
+                },
+            )
+        if net_tx is not None:
+            network_send_label = await tr.text("widget.stats.network_send")
+            network_send_value, network_send_unit = split_kibps(net_tx)
+            add_metric(
+                "network_send",
+                {
+                    "Id": "network_send",
+                    "Label": network_send_label,
+                    "Value": network_send_value,
+                    "Unit": network_send_unit,
+                    "Tooltip": f"{network_send_label} · {fmt_kibps(net_tx)}",
+                    "ActionIds": [network_action],
+                },
+            )
 
         processes = overview.get("processes") or {}
+        processes_count_text = fmt_count(processes.get("count"))
         add_metric(
             "processes",
             {
                 "Id": "processes",
                 "Label": await tr.text("widget.stats.processes"),
-                "Value": str(processes.get("count") or "—"),
-                "Tooltip": await tr.text("overview.processes.title", count=processes.get("count") or "—"),
+                "Value": processes_count_text,
+                "Tooltip": await tr.text("overview.processes.title", count=processes_count_text),
             },
         )
         threads = _num(processes.get("threads"))
@@ -2039,7 +2071,7 @@ class ArgusPlugin(Plugin):
                     continue
                 value = _num(means[index]) if index < len(means) else None
                 points.append({"Time": millis, "Value": value})
-            if not points:
+            if not points or not any(point["Value"] is not None for point in points):
                 continue
             unit = str(info.get("unit") or (metrics.get(key) or {}).get("unit") or "")
             unit_text = unit_symbol(unit)
@@ -2545,8 +2577,8 @@ class ArgusPlugin(Plugin):
             )
 
         disks = overview.get("disks") or []
-        disk_read = sum(_num(d.get("readKiBps")) or 0 for d in disks)
-        disk_write = sum(_num(d.get("writeKiBps")) or 0 for d in disks)
+        disk_read = sum_known(d.get("readKiBps") for d in disks)
+        disk_write = sum_known(d.get("writeKiBps") for d in disks)
         no_volumes = await tr.text("generic.no_volumes")
         disk_lines_list: list[str] = []
         disk_subtitle_items: list[str] = []
@@ -2603,8 +2635,8 @@ class ArgusPlugin(Plugin):
         )
 
         adapters = overview.get("networkAdapters") or []
-        net_rx = sum(_num(n.get("receiveKiBps")) or 0 for n in adapters)
-        net_tx = sum(_num(n.get("sendKiBps")) or 0 for n in adapters)
+        net_rx = sum_known(n.get("receiveKiBps") for n in adapters)
+        net_tx = sum_known(n.get("sendKiBps") for n in adapters)
         net_lines_list: list[str] = []
         adapter_names: list[str] = []
         for n in adapters:
@@ -2666,11 +2698,11 @@ class ArgusPlugin(Plugin):
         uptime_text = await format_duration_text(tr, uptime_hours * 3600) if uptime_hours is not None else "—"
         add(
             Result(
-                title=await tr.text("overview.processes.title", count=processes_info.get("count") or "—"),
+                title=await tr.text("overview.processes.title", count=fmt_count(processes_info.get("count"))),
                 sub_title=await tr.text(
                     "overview.processes.subtitle",
-                    threads=processes_info.get("threads") or "—",
-                    handles=processes_info.get("handles") or "—",
+                    threads=fmt_count(processes_info.get("threads")),
+                    handles=fmt_count(processes_info.get("handles")),
                     uptime=uptime_text,
                     recording=recording,
                 ),
@@ -3006,8 +3038,8 @@ class ArgusPlugin(Plugin):
         lines.append(
             await tr.text(
                 "process.preview.runtime",
-                threads=detail.get("threads") or "—",
-                handles=detail.get("handles") or "—",
+                threads=fmt_count(detail.get("threads")),
+                handles=fmt_count(detail.get("handles")),
                 started=detail.get("startedAt") or "—",
             )
         )
@@ -3443,7 +3475,7 @@ class ArgusPlugin(Plugin):
         )
         at = [str(value) for value in answer.get("at") or []]
         series = answer.get("series") or {}
-        active_keys = [key for key in present_keys if isinstance(series.get(key), dict)]
+        active_keys = [key for key in present_keys if series_has_values(series.get(key))]
         if not active_keys:
             return [
                 Result(
@@ -3476,13 +3508,14 @@ class ArgusPlugin(Plugin):
             unit_text = unit_symbol(unit)
             unit_suffix = f" ({unit_text})" if unit_text else ""
             preview_lines.append(f"**{md_escape(key_labels[key])}**{unit_suffix}")
-            numeric_peaks = [abs(_num(value) or 0) for value in peaks]
+            numeric_peaks = [abs(number) for value in peaks if (number := _num(value)) is not None]
             scale = max(numeric_peaks, default=0) or 1
             chart_lines: list[str] = []
             for index, at_text in enumerate(at):
                 mean_value = means[index] if index < len(means) else None
                 peak_value = peaks[index] if index < len(peaks) else None
-                bar_length = max(0, min(10, round(10 * (abs(_num(peak_value) or 0) / scale))))
+                peak_number = _num(peak_value)
+                bar_length = max(0, min(10, round(10 * (abs(peak_number) / scale)))) if peak_number is not None else 0
                 bar = "█" * bar_length + "░" * (10 - bar_length)
                 mean_text = await tr.text("history.trend.mean_short", value=fmt_quantity(mean_value, unit))
                 max_text = await tr.text("history.trend.max_short", value=fmt_quantity(peak_value, unit))
