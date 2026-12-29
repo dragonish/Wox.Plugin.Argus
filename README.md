@@ -43,6 +43,7 @@ Depending on the selected result, available actions include opening Argus, viewi
 
 - **Path to argus.exe** — Leave empty to detect common install locations and Scoop automatically, or enter the full path to `argus.exe` if it is not found.
 - **Result limit** — Maximum number of processes shown (`1`–`50`, default `15`).
+- **Detail load limit** — Number of top results that load full details such as the path, file icon, window titles, signature and path-related actions (`0`–`50`, default `15`). Results beyond this limit show basic information; use **View process details** for the rest. Set to `0` to disable detail preloading.
 - **Confirm before ending a process** — Show a confirmation form before terminating a process (enabled by default).
 
 ## Homepage widgets

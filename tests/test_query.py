@@ -297,7 +297,12 @@ class FakeApi:
     def __init__(self, locale: str = "en_US") -> None:
         self.locale = locale
         self.translations = load_translations(locale)
-        self.settings = {"argus_path": "", "result_limit": "15", "confirm_end_process": "true"}
+        self.settings = {
+            "argus_path": "",
+            "result_limit": "15",
+            "detail_limit": "15",
+            "confirm_end_process": "true",
+        }
         self.copied: list[str] = []
         self.toasts: list[str] = []
         self.changed_queries: list[str] = []
@@ -781,6 +786,101 @@ class TestQueries(unittest.TestCase):
             ],
         )
         self.assertEqual([tool for tool, _ in calls], ["get_overview", "list_processes"])
+
+    def _detail_list_override(
+        self,
+        rows: list[dict[str, Any]],
+        calls: list[tuple[str, dict[str, Any]]],
+    ) -> Any:
+        async def fake_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            calls.append((tool, arguments))
+            if tool == "list_processes":
+                limit = int(arguments.get("limit") or len(rows))
+                return {"matched": len(rows), "shown": min(limit, len(rows)), "processes": rows[:limit]}
+            if tool == "get_process":
+                pid = int(arguments["pid"])
+                return {
+                    **PROCESS_DETAIL,
+                    "pid": pid,
+                    "name": f"proc{pid}.exe",
+                    "path": rf"C:\Programs\proc{pid}.exe",
+                }
+            raise AssertionError(f"unexpected tool {tool}")
+
+        return fake_call
+
+    def _detail_rows(self, count: int) -> list[dict[str, Any]]:
+        return [
+            {**PROCESS_ROW, "pid": 5000 + index, "name": f"proc{5000 + index}.exe"}
+            for index in range(count)
+        ]
+
+    def test_detail_limit_defaults_to_result_limit(self) -> None:
+        plugin, api, calls = make_plugin()
+        rows = self._detail_rows(15)
+        plugin.call_override = self._detail_list_override(rows, calls)
+
+        response = run_query(plugin, "", command="cpu")
+
+        self.assertEqual(len(response.results), 15)
+        detail_pids = [arguments["pid"] for tool, arguments in calls if tool == "get_process"]
+        self.assertEqual(detail_pids, [row["pid"] for row in rows])
+        for result in response.results:
+            self.assertIn("copy_path", {action.id for action in result.actions})
+            self.assertNotIn(api.tr("process.preview.hint"), result.preview.preview_data)
+
+    def test_detail_limit_controls_preloaded_details(self) -> None:
+        plugin, api, calls = make_plugin()
+        api.settings["result_limit"] = "10"
+        api.settings["detail_limit"] = "3"
+        rows = self._detail_rows(10)
+        plugin.call_override = self._detail_list_override(rows, calls)
+
+        response = run_query(plugin, "", command="cpu")
+
+        list_calls = [arguments for tool, arguments in calls if tool == "list_processes"]
+        self.assertEqual(list_calls[0]["limit"], 10)
+        detail_pids = [arguments["pid"] for tool, arguments in calls if tool == "get_process"]
+        self.assertEqual(detail_pids, [row["pid"] for row in rows[:3]])
+        self.assertEqual(len(response.results), 10)
+        for result in response.results[:3]:
+            action_ids = {action.id for action in result.actions}
+            self.assertIn("copy_path", action_ids)
+            self.assertIn("open_folder", action_ids)
+            self.assertNotIn(api.tr("process.preview.hint"), result.preview.preview_data)
+        for result in response.results[3:]:
+            action_ids = {action.id for action in result.actions}
+            self.assertNotIn("copy_path", action_ids)
+            self.assertNotIn("open_folder", action_ids)
+            self.assertIn(api.tr("process.preview.hint"), result.preview.preview_data)
+
+    def test_detail_limit_greater_than_result_limit_fetches_returned_rows(self) -> None:
+        plugin, api, calls = make_plugin()
+        api.settings["result_limit"] = "5"
+        api.settings["detail_limit"] = "30"
+        rows = self._detail_rows(5)
+        plugin.call_override = self._detail_list_override(rows, calls)
+
+        response = run_query(plugin, "", command="cpu")
+
+        self.assertEqual(len(response.results), 5)
+        detail_pids = [arguments["pid"] for tool, arguments in calls if tool == "get_process"]
+        self.assertEqual(detail_pids, [row["pid"] for row in rows])
+
+    def test_detail_limit_boundaries_and_fallback(self) -> None:
+        rows = self._detail_rows(50)
+        for raw, expected in (("0", 0), ("-3", 0), ("999", 50), ("bad", 15), ("", 15)):
+            with self.subTest(detail_limit=raw):
+                plugin, api, calls = make_plugin()
+                api.settings["result_limit"] = "50"
+                api.settings["detail_limit"] = raw
+                plugin.call_override = self._detail_list_override(rows, calls)
+
+                response = run_query(plugin, "", command="cpu")
+
+                self.assertEqual(len(response.results), 50)
+                detail_pids = [arguments["pid"] for tool, arguments in calls if tool == "get_process"]
+                self.assertEqual(detail_pids, [row["pid"] for row in rows[:expected]])
 
     def test_search_process_with_detail_preview(self) -> None:
         plugin, api, _ = make_plugin()
@@ -2327,6 +2427,30 @@ class TestWidgets(unittest.TestCase):
                 {"InstanceId": "i1", "WidgetId": widget_id, "Settings": {}, "ActionId": action_id},  # type: ignore[arg-type]
             )
         )
+
+    def test_manifest_settings(self) -> None:
+        manifest = json.loads((_PROJECT_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        definitions = {definition["Value"]["Key"]: definition for definition in manifest["SettingDefinitions"]}
+        self.assertEqual(list(definitions), ["argus_path", "result_limit", "detail_limit", "confirm_end_process"])
+        detail = definitions["detail_limit"]
+        self.assertEqual(detail["Type"], "textbox")
+        self.assertEqual(detail["Value"]["DefaultValue"], "15")
+        self.assertEqual(
+            detail["Value"]["Validators"],
+            [{"Type": "is_number", "Value": {"IsInteger": True, "IsFloat": False}}],
+        )
+        en = manifest["I18n"]["en_US"]
+        zh = manifest["I18n"]["zh_CN"]
+        for definition in manifest["SettingDefinitions"]:
+            value = definition["Value"]
+            for field in ("Label", "Tooltip"):
+                reference = value.get(field)
+                if not reference:
+                    continue
+                self.assertTrue(reference.startswith("i18n:"))
+                key = reference[len("i18n:") :]
+                self.assertIn(key, en)
+                self.assertIn(key, zh)
 
     def test_manifest_widgets(self) -> None:
         manifest = json.loads((_PROJECT_ROOT / "plugin.json").read_text(encoding="utf-8"))

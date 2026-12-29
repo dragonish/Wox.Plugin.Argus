@@ -431,6 +431,28 @@
             "IsPlatformSpecific": false
         },
         {
+            "Type": "textbox",
+            "Value": {
+                "Key": "detail_limit",
+                "Label": "i18n:setting_detail_limit",
+                "DefaultValue": "15",
+                "Tooltip": "i18n:setting_detail_limit_tooltip",
+                "Validators": [
+                    {
+                        "Type": "is_number",
+                        "Value": {
+                            "IsInteger": true,
+                            "IsFloat": false
+                        }
+                    }
+                ],
+                "Style": {
+                    "Width": 120
+                }
+            },
+            "IsPlatformSpecific": false
+        },
+        {
             "Type": "checkbox",
             "Value": {
                 "Key": "confirm_end_process",
@@ -460,7 +482,9 @@
             "setting_argus_path": "Path to argus.exe",
             "setting_argus_path_tooltip": "Leave empty to auto-detect common install locations and Scoop.",
             "setting_result_limit": "Result limit",
-            "setting_result_limit_tooltip": "Maximum number of processes shown (1-50).",
+            "setting_result_limit_tooltip": "Maximum number of processes shown (1-50). Full details are loaded for the first “Detail load limit” results.",
+            "setting_detail_limit": "Detail load limit",
+            "setting_detail_limit_tooltip": "Number of top results that load full details (0-50, default 15). Results beyond this limit show basic information only; use “View process details” for the rest. Set to 0 to disable preloading.",
             "setting_confirm_end_process": "Confirm before ending a process",
             "setting_confirm_end_process_tooltip": "Show a confirmation form before terminating a process.",
             "widget_overview_name": "System Load",
@@ -534,7 +558,9 @@
             "setting_argus_path": "argus.exe 路径",
             "setting_argus_path_tooltip": "留空则自动探测常见安装位置和 Scoop。",
             "setting_result_limit": "结果数量上限",
-            "setting_result_limit_tooltip": "最多显示的进程数量（1-50）。",
+            "setting_result_limit_tooltip": "最多显示的进程数量（1-50）。前“详情加载数量上限”条结果会加载完整详情。",
+            "setting_detail_limit": "详情加载数量上限",
+            "setting_detail_limit_tooltip": "为前 N 条结果加载完整详情（0-50，默认 15）。超出上限的结果只显示基础信息，可通过“查看进程详情”查看完整内容；设为 0 表示不预加载。",
             "setting_confirm_end_process": "结束进程前确认",
             "setting_confirm_end_process_tooltip": "结束进程前先显示确认表单。",
             "widget_overview_name": "系统负载",

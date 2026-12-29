@@ -72,7 +72,10 @@ from wox_plugin import (
 
 PLUGIN_ICON = "images/app.svg"
 REQUEST_TIMEOUT_SECONDS = 4.0
-DETAIL_FETCH_LIMIT = 9
+DEFAULT_RESULT_LIMIT = 15
+MAX_RESULT_LIMIT = 50
+DEFAULT_DETAIL_LIMIT = 15
+MAX_DETAIL_LIMIT = 50
 LIST_PREVIEW_WIDTH_RATIO = 0.45
 DETAIL_PREVIEW_WIDTH_RATIO = 0.4
 WINDOW_TITLE_PREVIEW_COUNT = 5
@@ -1410,11 +1413,18 @@ class ArgusPlugin(Plugin):
         return executable
 
     async def _limit(self, ctx: Context) -> int:
-        raw = await self._setting(ctx, "result_limit", "15")
+        raw = await self._setting(ctx, "result_limit", str(DEFAULT_RESULT_LIMIT))
         try:
-            return max(1, min(50, int(raw)))
+            return max(1, min(MAX_RESULT_LIMIT, int(raw)))
         except ValueError:
-            return 15
+            return DEFAULT_RESULT_LIMIT
+
+    async def _detail_limit(self, ctx: Context) -> int:
+        raw = await self._setting(ctx, "detail_limit", str(DEFAULT_DETAIL_LIMIT))
+        try:
+            return max(0, min(MAX_DETAIL_LIMIT, int(raw)))
+        except ValueError:
+            return DEFAULT_DETAIL_LIMIT
 
     async def _confirm_end(self, ctx: Context) -> bool:
         return (await self._setting(ctx, "confirm_end_process", "true")).lower() != "false"
@@ -2914,7 +2924,8 @@ class ArgusPlugin(Plugin):
         else:
             resource = await tr.text(RESOURCE_KEYS.get(sort, sort))
             group = await tr.text("group.sorted_by", resource=resource)
-        details = await self._fetch_details(ctx, rows[:DETAIL_FETCH_LIMIT])
+        detail_limit = await self._detail_limit(ctx)
+        details = await self._fetch_details(ctx, rows[:detail_limit] if detail_limit > 0 else [])
         results: list[Result] = []
         for index, row in enumerate(rows):
             result = await self._process_result(
